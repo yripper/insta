@@ -18,6 +18,8 @@ pub struct CachedThread {
     pub full_name: String,
     /// The id in instagram.com/direct/t/<id> links, when known.
     pub web_id: Option<String>,
+    /// The user's chat with themselves. `peer_id`/`username` are then the user's own.
+    pub is_self: bool,
     pub fetched_at: i64,
 }
 
@@ -29,9 +31,9 @@ impl Store {
         let tx = conn.transaction()?;
         for t in threads {
             tx.execute(
-                "INSERT OR REPLACE INTO thread_cache (thread_id, peer_id, username, full_name, web_id, fetched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![t.thread_id, t.peer_id, t.username, t.full_name, t.web_id, t.fetched_at],
+                "INSERT OR REPLACE INTO thread_cache (thread_id, peer_id, username, full_name, web_id, is_self, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![t.thread_id, t.peer_id, t.username, t.full_name, t.web_id, t.is_self, t.fetched_at],
             )?;
         }
         tx.commit()?;
@@ -42,7 +44,7 @@ impl Store {
     pub fn cached_threads(&self) -> Result<Vec<CachedThread>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT thread_id, peer_id, username, full_name, web_id, fetched_at FROM thread_cache
+            "SELECT thread_id, peer_id, username, full_name, web_id, is_self, fetched_at FROM thread_cache
              ORDER BY fetched_at DESC, thread_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -52,7 +54,8 @@ impl Store {
                 username: r.get(2)?,
                 full_name: r.get(3)?,
                 web_id: r.get(4)?,
-                fetched_at: r.get(5)?,
+                is_self: r.get(5)?,
+                fetched_at: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -74,12 +77,13 @@ impl Store {
         Ok(raw.and_then(|v| v.parse().ok()))
     }
 
-    /// Up to `limit` cached threads in `category` other than `except`, most recently seen first.
+    /// Up to `limit` cached threads in `category` other than `except` and the
+    /// self-chat, most recently seen first.
     pub fn threads_in_category(&self, category: &str, except: &str, limit: usize) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.thread_id FROM thread_cache c LEFT JOIN thread_state s ON s.thread_id = c.thread_id
-             WHERE COALESCE(s.category, 'general') = ?1 AND c.thread_id != ?2
+             WHERE COALESCE(s.category, 'general') = ?1 AND c.thread_id != ?2 AND c.is_self = 0
              ORDER BY c.fetched_at DESC, c.thread_id LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![category, except, limit as i64], |r| r.get(0))?;

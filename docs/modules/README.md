@@ -11,6 +11,7 @@ Open the ONE doc that matches the code you're touching. Don't load them all.
 | whisper | `src/whisper/` | [whisper.md](whisper.md) |
 | domain | `src/domain/` (actions, directory, pending, render, clock, errors) | [domain.md](domain.md) |
 | voice | `src/domain/voice.rs`, `src/store/voice.rs`, `src/store/sent.rs` | [voice.md](voice.md) |
+| media | `src/domain/media.rs`, `src/domain/post_ref.rs` | [media.md](media.md) |
 | send_queue | `src/domain/send_queue.rs` | [send_queue.md](send_queue.md) |
 | mcp | `src/mcp/` | [mcp.md](mcp.md) |
 | cli | `src/main.rs`, `src/cli/` | [cli.md](cli.md) |

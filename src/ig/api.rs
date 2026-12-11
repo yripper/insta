@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::types::{IgError, InboxPage, Me, Profile, SentMessage, Thread, ThreadPage, UserHit};
+use super::types::{IgError, InboxPage, Me, Post, PostPage, Profile, SentMessage, Thread, ThreadPage, UserHit};
 
 pub type IgResult<T> = Result<T, IgError>;
 
@@ -21,9 +21,16 @@ pub trait InstagramApi: Send + Sync {
     async fn search_users(&self, query: &str) -> IgResult<Vec<UserHit>>;
     /// A profile by username (lowercase, already validated). `None` when no such account.
     async fn profile(&self, username: &str) -> IgResult<Option<Profile>>;
+    /// One post or reel by its code (already validated). `None` when Instagram
+    /// has no such post.
+    async fn post(&self, code: &str) -> IgResult<Option<Post>>;
+    /// A page of a profile's grid by username (lowercase, already validated),
+    /// as the app orders it: pinned posts first. `None` when no such account.
+    async fn user_posts(&self, username: &str, cursor: Option<&str>) -> IgResult<Option<PostPage>>;
     async fn send_text(&self, thread_id: &str, text: &str) -> IgResult<SentMessage>;
     /// Shows "Seen" to the other person, up to `item_id`.
     async fn mark_seen(&self, thread_id: &str, item_id: &str) -> IgResult<()>;
-    /// Downloads a media URL Instagram returned (voice notes). Fails past `max_bytes`.
+    /// Downloads a media URL Instagram returned (voice notes, post images,
+    /// post audio). Fails past `max_bytes`.
     async fn fetch_media(&self, url: &str, max_bytes: usize) -> IgResult<Vec<u8>>;
 }

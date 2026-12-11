@@ -43,7 +43,7 @@ optional. Without `fb_dtsg`, or without `Sec-Fetch-Site`, the response is HTML. 
 `{data, extensions}`; on failure it's `{errors:[{message}]}` (e.g. "missing_required_variable_value").
 
 `doc_id`s are tied to the web bundle and can change when Instagram deploys. They live in one table
-in code (overridable from config.json) so a change is a config edit, not a release.
+of constants in `src/ig/http.rs` (not overridable at runtime), so a change is a one-line code edit.
 
 Every `__relay_internal__pv__*` variable below is a feature flag the web client sends; send the
 same values.
@@ -79,7 +79,7 @@ resp: `data.fetch__SlideMailbox.threads_by_folder` (same edges/page_info shape).
 - `folder` (`PRIMARY`…), `system_folder` (`INBOX`).
 - `last_activity_timestamp_ms: string(ms)`, `is_muted: bool`, `marked_as_unread: bool`, `is_pin`.
 - `thread_title`
-- `users[]` (without the viewer): `{id (== pk, IG id), interop_messaging_user_fbid, username, full_name, is_verified, friendship_status}`
+- `users[]` (without the viewer): `{id (== pk, IG id), interop_messaging_user_fbid, username, full_name, is_verified, friendship_status}`. Empty in the self-chat (see "Self-chat" below).
 - `viewer {id (IG id == ds_user_id), interop_messaging_user_fbid}`
 - `slide_read_receipts[] {participant_fbid, watermark_timestamp_ms}`: one per participant, keyed by
   **interop fbid**. Unread for me = newest incoming `timestamp_ms` > my watermark, or `marked_as_unread`.
@@ -193,6 +193,109 @@ Two steps, as the profile page itself does:
    resp: `data.user {pk, id, username, full_name, biography, external_url, category, follower_count,
    following_count, media_count, is_private, is_verified, is_business, friendship_status {following, followed_by, …},
    bio_links[], profile_pic_url, …}`, `data.viewer`. Replayed from a plain client 2026-11-07.
+
+## Posts and the self-chat (captured 2026-12-11)
+
+Captured from instagram.com in a logged-in browser (a post page, the public `@instagram` profile
+and its grid pagination, the inbox) and replayed from Playwright's APIRequestContext with the same
+minimal GraphQL call as above (`fb_dtsg`, `X-IG-App-ID`, `Sec-Fetch-Site`, `Accept-Language`,
+cookies). All ids below are fake.
+
+### doc_id drift
+On 2026-12-11 the web client used newer `doc_id`s for operations insta already calls:
+`PolarisDirectInboxQuery` `30045970898424867`, `IGDThreadDetailQuery` `29293392310330710`,
+`PolarisProfilePageContentQuery` `29442174885450179`. The ones in code (above) still answered with
+data the same day, so nothing changed in insta; if they start failing, these are the replacements
+(and their flag variables may have grown: the new thread-detail call also sends
+`IGDStoryReplyGroupingEnabled`, `IGDHideSeenWhenReadReceiptsOffGK` and `IGDSafetyNoticesWebEnabled`
+provider flags; the new profile call adds `PolarisLegalReportEnabled`).
+
+### Self-chat (the thread with yourself)
+- It's an ordinary inbox thread: `is_group: false`, `thread_subtype: "IG_ONLY_ONE_TO_ONE"`,
+  `folder: "PRIMARY"`, **`users: []` and `usersWithoutViewer: []`**; `viewer.id` is the viewer.
+  Every message's `sender_fbid` == `viewer.interop_messaging_user_fbid`.
+- So the signal is: not a group **and** `users[]` empty. (Checked on one account's self-thread.)
+- `IGDMessageListOffMsysQuery` with its `id` reads it like any thread (replayed: 20 messages).
+- Shares in it are the usual XMA cards. Beyond the fields in the table above, the XMA object also
+  carries `target_id` (the post's numeric media id, 19 digits, == the post's `pk`) and
+  `preview_image {url, fallback_url, width, height}` (a `*.cdninstagram.com` thumbnail). There's no
+  video URL on the card, so audio needs the post query below. Reel `target_url`s look like
+  `/reel/P001/?id=…&is_sponsored=…&is_ineligible_for_clips_chaining=…`.
+
+### Post by code
+name `PolarisPostRootQuery`, doc_id `29449182124741650`
+The post page (`/p/<code>/`) doesn't fire it: the server preloads its result into the HTML
+(`"queryID":"…","variables":{…},"queryName":"PolarisPostRootQuery"`). Replayed as a normal GraphQL
+POST with those variables, it returns the same data. A `/reel/<code>/` link redirects to the Reels tab
+(a different feed); the same code works with this query, so reels and posts share it.
+vars (all required; `{shortcode}` alone → `missing_required_variable_value`):
+`{include_longform_landscape_cover: false, shortcode: <code>,
+  __relay_internal__pv__PolarisLegalReportEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisAdDebugToolEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisShortDramaEnabledrelayprovider: true,
+  __relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider: true}`
+resp: `data.xdt_api__v1__media__shortcode__web_info.items[0]` → Media (below).
+- Unknown code → `errors[]` with `field_exception` (same as an unknown profile id). A private
+  account's post was not captured: check the profile (`is_private` + `friendship_status.following`)
+  first rather than relying on this error.
+
+### Media object (post query and profile grid)
+- `pk` (string, 19 digits), `id` (`<pk>_<owner id>`), `code` (the post code in links), `taken_at`
+  (unix seconds), `media_type` (1 photo, 2 video, 8 carousel), `product_type` (`feed`, `clips`
+  (reel), `carousel_container`, `longform`).
+- `caption {text, pk, created_at, has_translation}` or `null`; `user {pk, id, username, full_name,
+  is_private, is_verified}`; `owner_id` (grid only); `like_count`, `comment_count` (numbers),
+  `view_count` (null on the reel checked); `has_audio` (top level, videos).
+- `image_versions2.candidates[] {url, width, height}`: largest first (12 sizes on the one checked),
+  on `*.cdninstagram.com`. Videos have one too (the cover).
+- `video_versions[] {type (101/102/103), url, width, height}` for videos, `null` for photos. On the reel
+  checked all three URLs served the **same** progressive mp4 (a video track + AAC `mp4a` audio), 10.7 MB for 61 s.
+- `video_dash_manifest`: an MPD XML string. One `AdaptationSet contentType="video"` (several
+  `video/mp4` representations) and one `contentType="audio"` with a `Representation`
+  `mimeType="audio/mp4" codecs="mp4a.40.5"` whose `<BaseURL>` (XML-escaped `&amp;`) is an
+  **audio-only** mp4 on `*.cdninstagram.com`: 385 KB for the same 61 s (~50 kbps, so Whisper's 25 MB
+  fits about an hour). `MPD@mediaPresentationDuration="PT60.672291S"` is the only duration on the
+  object (there's no `video_duration` field).
+- `carousel_media_count`, `carousel_media[]` for `media_type` 8: each child has `id, pk, media_type,
+  image_versions2, video_versions, video_dash_manifest, original_width, original_height,
+  accessibility_caption, carousel_parent_id` (no `has_audio`). Video children have their own
+  manifest. The parent has `video_versions` and `video_dash_manifest` null.
+- `timeline_pinned_user_ids[]` (grid): non-empty (contains the owner's id) on pinned posts, `[]`
+  otherwise. Pinned posts come first in the grid, out of date order (checked on three public
+  profiles with 1–3 pins).
+
+### CDN downloads (post media)
+- Video, audio-only and image URLs are signed (`oe=` expiry) and download with **no cookies**:
+  `video/mp4` (the audio-only track is also served as `video/mp4`, `ftyp` brand `mp41`, no video
+  track) and `image/jpeg` (`ffd8ffe0`). Fetch the post fresh before downloading.
+
+### Profile posts (first page)
+name `PolarisProfilePostsQuery`, doc_id `30256722173933552`
+Takes the **username**, so no profile-id lookup is needed.
+vars: `{data: {count: 12, include_reel_media_seen_timestamp: true, include_relationship_info: true,
+  latest_besties_reel_media: true, latest_reel_media: true}, username: <username>,
+  __relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider: true,
+  __relay_internal__pv__PolarisShortDramaEnabledrelayprovider: true,
+  __relay_internal__pv__PolarisSEOIsCrawlerrelayprovider: false,
+  __relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider: false,
+  __relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider: false}`
+resp: `data.xdt_api__v1__feed__user_timeline_graphql_connection {edges[{node: Media}], page_info
+  {end_cursor, has_next_page, has_previous_page, start_cursor}}` (+ `data.xdt_viewer`). 12 per page,
+  each node a full Media object (media URLs and manifests included).
+- Unknown username → `errors[]` with `field_exception`.
+
+### Profile posts (next pages)
+name `PolarisProfilePostsTabContentQuery_connection`, doc_id `29992045333816371`
+vars: the first page's, plus `{after: <end_cursor>, before: null, first: 12, last: null,
+  include_multi_captions: true, pass_links_in_media_enabled: false,
+  pass_product_tag_indicator_enabled: false}`.
+resp: same connection shape. Replayed: the second page shared no codes with the first; scrolling in
+the browser fired it 6 times in a row with the previous `end_cursor`.
 
 ## Errors (not yet observed; best guesses to confirm)
 - Logged out / dead session: the inbox HTML has no DTSG token (and the `<html>` class has `not-logged-in`)

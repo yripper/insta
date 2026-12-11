@@ -296,3 +296,198 @@ fn profile_maps_counts_bio_and_friendship() {
     assert!(p.is_verified && p.followed_by && !p.following);
     assert_eq!(parse_profile(&json!({"data": {"user": null}})), None);
 }
+
+#[test]
+fn self_chat_is_a_one_to_one_with_no_users() {
+    let mut own = thread("TH002", false, vec![], 0);
+    own["node"]["as_ig_direct_thread"]["users"] = json!([]);
+    let mut group = thread("TH003", true, vec![], 0);
+    group["node"]["as_ig_direct_thread"]["users"] = json!([]);
+    let p = parse_inbox(&inbox(vec![thread("TH001", false, vec![], 0), own, group], false)).unwrap();
+    let flags: Vec<(bool, bool)> = p.page.threads.iter().map(|t| (t.is_self, t.peer.is_some())).collect();
+    assert_eq!(flags, vec![(false, true), (true, false), (false, false)], "1:1, self-chat, group");
+}
+
+const CDN: &str = "https://scontent.cdninstagram.com/v";
+
+fn candidates() -> Value {
+    // Deliberately not largest-first.
+    json!({"candidates": [
+        {"url": format!("{CDN}/small.jpg?oe=1"), "width": 320, "height": 320},
+        {"url": format!("{CDN}/big.jpg?oe=1"), "width": 1080, "height": 1350},
+        {"url": format!("{CDN}/mid.jpg?oe=1"), "width": 640, "height": 800}
+    ]})
+}
+
+fn manifest(audio: bool) -> String {
+    let audio_set = if audio {
+        r#"<AdaptationSet id="1" contentType="audio" subsegmentAlignment="true"><Representation id="A1" mimeType="audio/mp4" codecs="mp4a.40.5" bandwidth="50000"><BaseURL>https://scontent.cdninstagram.com/v/fake-audio.mp4?oe=1&amp;_nc_ht=x&amp;efg=y</BaseURL></Representation></AdaptationSet>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" minBufferTime="PT1.5S" type="static" mediaPresentationDuration="PT60.672291S"><Period id="0" duration="PT60.672291S"><AdaptationSet id="0" contentType="video" maxWidth="720"><Representation id="V1" mimeType="video/mp4" codecs="avc1.4d401f"><BaseURL>https://scontent.cdninstagram.com/v/fake-video.mp4?oe=1&amp;a=1</BaseURL></Representation></AdaptationSet>{audio_set}</Period></MPD>"#
+    )
+}
+
+fn media(code: &str, media_type: u64) -> Value {
+    json!({"pk": "1000000000000000001", "id": "1000000000000000001_1001", "code": code, "taken_at": 1700000000,
+        "media_type": media_type, "product_type": "feed", "caption": {"text": "fake caption", "pk": "1"},
+        "user": {"pk": "1001", "id": "1001", "username": "ana", "full_name": "Ana Example"},
+        "like_count": 12, "comment_count": 3, "view_count": null, "image_versions2": candidates(),
+        "video_versions": null, "video_dash_manifest": null, "timeline_pinned_user_ids": []})
+}
+
+fn reel(code: &str, audio: bool) -> Value {
+    let mut m = media(code, 2);
+    m["product_type"] = json!("clips");
+    m["has_audio"] = json!(true);
+    m["video_versions"] = json!([
+        {"type": 101, "url": format!("{CDN}/fake.mp4?oe=1"), "width": 720, "height": 1280},
+        {"type": 102, "url": format!("{CDN}/fake-2.mp4?oe=1"), "width": 480, "height": 854}
+    ]);
+    m["video_dash_manifest"] = json!(manifest(audio));
+    m
+}
+
+#[test]
+fn photo_post_maps_author_caption_counts_and_largest_image() {
+    let p = parse_post(&media("P001", 1)).unwrap();
+    assert_eq!(
+        (p.pk.as_str(), p.code.as_str(), p.kind, p.taken_at),
+        ("1000000000000000001", "P001", PostKind::Photo, 1700000000)
+    );
+    assert_eq!(p.author, User { id: "1001".into(), username: "ana".into(), full_name: "Ana Example".into() });
+    assert_eq!(p.caption.as_deref(), Some("fake caption"));
+    assert_eq!((p.like_count, p.comment_count), (Some(12), Some(3)));
+    assert!(!p.pinned);
+    assert_eq!(p.items.len(), 1);
+    let item = &p.items[0];
+    assert!(!item.is_video);
+    assert_eq!(item.image_url.as_deref(), Some("https://scontent.cdninstagram.com/v/big.jpg?oe=1"), "most pixels wins");
+    assert_eq!((item.video_url.as_deref(), item.audio_url.as_deref(), item.duration_ms), (None, None, None));
+}
+
+#[test]
+fn reel_takes_video_audio_track_and_duration() {
+    let p = parse_post(&reel("P002", true)).unwrap();
+    assert_eq!(p.kind, PostKind::Video);
+    let item = &p.items[0];
+    assert!(item.is_video);
+    assert_eq!(item.video_url.as_deref(), Some("https://scontent.cdninstagram.com/v/fake.mp4?oe=1"));
+    assert_eq!(
+        item.audio_url.as_deref(),
+        Some("https://scontent.cdninstagram.com/v/fake-audio.mp4?oe=1&_nc_ht=x&efg=y"),
+        "the audio set's BaseURL, unescaped, not the video's"
+    );
+    assert_eq!(item.duration_ms, Some(60_672));
+    assert!(item.image_url.is_some(), "the cover");
+}
+
+#[test]
+fn manifest_without_audio_set_has_no_audio_url() {
+    let p = parse_post(&reel("P003", false)).unwrap();
+    assert_eq!(p.items[0].audio_url, None);
+    assert_eq!(p.items[0].duration_ms, Some(60_672));
+    assert!(p.items[0].video_url.is_some());
+}
+
+#[test]
+fn carousel_has_one_item_per_child_photo_or_video() {
+    let mut m = media("P004", 8);
+    m["product_type"] = json!("carousel_container");
+    m["carousel_media_count"] = json!(2);
+    m["carousel_media"] = json!([
+        {"id": "C1", "pk": "C1", "media_type": 1, "image_versions2": candidates(), "video_versions": null,
+         "video_dash_manifest": null},
+        {"id": "C2", "pk": "C2", "media_type": 2, "image_versions2": candidates(),
+         "video_versions": [{"type": 101, "url": format!("{CDN}/child.mp4?oe=1"), "width": 720, "height": 1280}],
+         "video_dash_manifest": manifest(true)}
+    ]);
+    let p = parse_post(&m).unwrap();
+    assert_eq!(p.kind, PostKind::Carousel);
+    assert_eq!(p.items.len(), 2);
+    assert!(!p.items[0].is_video && p.items[0].video_url.is_none());
+    assert!(p.items[1].is_video);
+    assert_eq!(p.items[1].video_url.as_deref(), Some("https://scontent.cdninstagram.com/v/child.mp4?oe=1"));
+    assert!(p.items[1].audio_url.is_some());
+}
+
+#[test]
+fn posts_need_pk_code_and_known_type_and_tolerate_nulls() {
+    assert!(parse_post(&media("P001", 5)).is_none());
+    let mut no_code = media("P001", 1);
+    no_code["code"] = json!("");
+    assert!(parse_post(&no_code).is_none());
+    let mut bare = media("P001", 1);
+    bare["caption"] = Value::Null;
+    bare["like_count"] = Value::Null;
+    bare["pk"] = json!(1000000000000000001_u64);
+    let p = parse_post(&bare).unwrap();
+    assert_eq!(p.pk, "1000000000000000001", "a numeric pk works too");
+    assert_eq!((p.caption, p.like_count), (None, None));
+}
+
+#[test]
+fn post_query_reads_the_first_item_or_none() {
+    let body = json!({"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [media("P001", 1)]}}});
+    assert_eq!(parse_post_query(&body).unwrap().unwrap().code, "P001");
+    let empty = json!({"data": {"xdt_api__v1__media__shortcode__web_info": {"items": []}}});
+    assert_eq!(parse_post_query(&empty).unwrap(), None);
+    assert!(parse_post_query(&json!({"data": {}})).is_err());
+}
+
+#[test]
+fn post_page_keeps_order_pins_and_cursor() {
+    let mut pinned = media("P001", 1);
+    pinned["timeline_pinned_user_ids"] = json!(["1001"]);
+    let body = |next: bool| {
+        json!({"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
+            "edges": [{"node": pinned.clone()}, {"node": reel("P002", true)}, {"node": {"pk": "x"}}],
+            "page_info": {"end_cursor": "CUR2", "has_next_page": next, "has_previous_page": false, "start_cursor": "S"}
+        }, "xdt_viewer": {}}})
+    };
+    let page = parse_post_page(&body(true)).unwrap();
+    let got: Vec<(&str, bool)> = page.posts.iter().map(|p| (p.code.as_str(), p.pinned)).collect();
+    assert_eq!(got, vec![("P001", true), ("P002", false)], "order kept, broken node skipped");
+    assert_eq!(page.next_cursor.as_deref(), Some("CUR2"));
+    assert_eq!(parse_post_page(&body(false)).unwrap().next_cursor, None);
+    assert!(parse_post_page(&json!({"data": {}})).is_err());
+}
+
+#[test]
+fn iso8601_durations() {
+    assert_eq!(iso8601_duration_ms("PT60.672291S"), Some(60_672));
+    assert_eq!(iso8601_duration_ms("PT1M2.5S"), Some(62_500));
+    assert_eq!(iso8601_duration_ms("PT60S"), Some(60_000));
+    assert_eq!(iso8601_duration_ms("PT1H"), Some(3_600_000));
+    assert_eq!(iso8601_duration_ms("PT1H0M0.001S"), Some(3_600_001));
+    assert_eq!(iso8601_duration_ms("P1DT1S"), Some(86_401_000));
+    for bad in ["", "P", "PT", "60S", "PT1.5.5S", "P1M", "PT1X", "PT.5S", "PT5"] {
+        assert_eq!(iso8601_duration_ms(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn xml_entities_are_unescaped_once() {
+    assert_eq!(xml_unescape("a&amp;b&lt;c&gt;d&quot;e&apos;f"), "a&b<c>d\"e'f");
+    assert_eq!(xml_unescape("&amp;lt;"), "&lt;", "no double unescape");
+    assert_eq!(xml_unescape("plain"), "plain");
+}
+
+#[test]
+fn mpd_helpers_match_whole_names_only() {
+    let mpd = r#"<MPD mediaPresentationDuration="PT2S"><AdaptationSetX contentType="audio"><BaseURL>wrong</BaseURL></AdaptationSetX><AdaptationSet xcontentType="audio" contentType="video"><BaseURL>video</BaseURL></AdaptationSet><AdaptationSet contentType="audio"><Representation><BaseURL> right </BaseURL></Representation></AdaptationSet></MPD>"#;
+    assert_eq!(mpd_audio_url(mpd).as_deref(), Some("right"));
+    assert_eq!(mpd_duration_ms(mpd), Some(2_000));
+    assert_eq!(mpd_audio_url(""), None);
+    assert_eq!(mpd_duration_ms("<MPD>"), None);
+}
+
+#[test]
+fn field_exception_is_detected_with_or_without_data() {
+    assert!(is_field_exception(&json!({"errors": [{"message": "field_exception"}], "data": null})));
+    assert!(is_field_exception(&json!({"errors": [{"message": "x: field_exception"}], "data": {"y": null}})));
+    assert!(!is_field_exception(&json!({"errors": [{"message": "missing_required_variable_value"}]})));
+    assert!(!is_field_exception(&json!({"data": {}})));
+}

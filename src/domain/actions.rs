@@ -1,15 +1,18 @@
 //! What each MCP tool does, independent of MCP. Every method that takes a
-//! chat accepts an id, @username or part of a name and refuses to guess
-//! between several.
+//! chat accepts an id, @username or part of a name (or `me` for the user's
+//! chat with themselves) and refuses to guess between several.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
 
 use super::clock::Timer;
-use super::directory::{Directory, direct_id, display_name, profile_username, to_cached};
+use super::directory::{Directory, direct_id, display_name, is_self_query, profile_username};
 use super::errors::{Error, Result};
+use super::media::MediaStore;
 use super::pending::{Candidate, is_muted, label_active, select_pending};
+use super::post_ref::{PostCode, parse_post_ref};
 use super::render::{RenderedMessage, duration, render_message, rfc3339};
 use super::send_queue::{Enqueued, QueueStatus, SendQueue};
 use super::voice::{
@@ -17,7 +20,7 @@ use super::voice::{
     stale_profiles, valid_category, voice_context,
 };
 use crate::ig::InstagramApi;
-use crate::ig::types::{Me, Message, MessageKind, Micros, Profile, Thread, User, UserHit};
+use crate::ig::types::{Me, MediaItem, Message, MessageKind, Micros, Post, PostKind, Profile, Thread, User, UserHit};
 use crate::store::{CachedThread, Label, LabelKind, Store, WatchLevel};
 use crate::whisper::{MAX_AUDIO_BYTES, Transcriber, audio_file_name};
 
@@ -30,6 +33,12 @@ const CHAT_NOTES_MAX: usize = 2_000;
 /// How far back transcribe_voice looks for the item.
 const VOICE_SEARCH_PAGES: usize = 3;
 const VOICE_SEARCH_PAGE: usize = 50;
+/// One Instagram grid page. More would mean several paced calls per listing.
+pub const POSTS_PAGE: usize = 12;
+const CAPTION_PREVIEW: usize = 300;
+/// Largest post image get_post downloads. Instagram's biggest candidates are
+/// a few MiB; anything far past that isn't a post image.
+pub const IMAGE_CAP: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatSummary {
@@ -46,6 +55,9 @@ pub struct ChatSummary {
     /// The chat on instagram.com, when Instagram gave its web id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// The user's chat with themselves (`me`): never pending.
+    #[serde(rename = "self", skip_serializing_if = "std::ops::Not::not")]
+    pub is_self: bool,
 }
 
 /// A person from Instagram's search, with the chat insta knows with them.
@@ -140,6 +152,60 @@ pub struct Saved {
     pub ok: bool,
 }
 
+/// One post of a profile grid. The caption is other people's text.
+#[derive(Debug, Serialize)]
+pub struct PostSummary {
+    /// 1-based place in the grid as the app shows it, pinned posts first.
+    pub position: usize,
+    pub pinned: bool,
+    pub code: String,
+    pub link: String,
+    pub kind: PostKind,
+    pub date: String,
+    /// Cut to about 300 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub like_count: Option<u64>,
+    pub comment_count: Option<u64>,
+    /// Images and videos in the post.
+    pub items: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostList {
+    pub user: String,
+    pub posts: Vec<PostSummary>,
+    /// Pass as `cursor` for the next posts.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostItemReport {
+    /// 1-based, in carousel order.
+    pub index: u32,
+    pub is_video: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// The saved image (a video's cover), when downloaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// A post in full. The caption is other people's text.
+#[derive(Debug, Serialize)]
+pub struct PostReport {
+    pub code: String,
+    pub link: String,
+    pub author: User,
+    pub date: String,
+    pub kind: PostKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub like_count: Option<u64>,
+    pub comment_count: Option<u64>,
+    pub items: Vec<PostItemReport>,
+}
+
 pub struct Actions {
     api: Arc<dyn InstagramApi>,
     store: Arc<Store>,
@@ -148,10 +214,7 @@ pub struct Actions {
     queue: Arc<SendQueue>,
     whisper: Arc<dyn Transcriber>,
     timer: Arc<dyn Timer>,
-}
-
-fn thread_name(t: &Thread) -> String {
-    to_cached(t, 0).map_or_else(|| t.id.clone(), |c| display_name(&c))
+    media: MediaStore,
 }
 
 fn peer_of(c: &CachedThread) -> User {
@@ -169,14 +232,89 @@ fn check_category(category: Option<&str>) -> Result<()> {
     }
 }
 
-/// Whether a thread is what `query` names: its id, its web id or link, or
-/// part of the peer's username or name.
-fn thread_matches(t: &Thread, query: &str) -> bool {
+/// Whether a thread (shown as `name`) is what `query` names: its id, its web
+/// id or link, `me` for the self-chat, or part of the name.
+fn thread_matches(t: &Thread, name: &str, query: &str) -> bool {
     if let Some(id) = direct_id(query) {
         return t.id == id || t.web_id.as_deref() == Some(id.as_str());
     }
+    if is_self_query(query) {
+        return t.is_self;
+    }
     let q = query.trim().trim_start_matches('@').to_lowercase();
-    t.id == query.trim() || (!q.is_empty() && thread_name(t).to_lowercase().contains(&q))
+    t.id == query.trim() || (!q.is_empty() && name.to_lowercase().contains(&q))
+}
+
+/// Voice, notes and categories describe how the user writes to people.
+fn not_self(c: &CachedThread) -> Result<()> {
+    if c.is_self {
+        return Err(Error::Invalid(
+            "that's the user's chat with themselves (me): voice, notes and categories are only for chats with other people"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The first `max` characters, with an ellipsis when cut. Cuts on char
+/// boundaries, so multibyte text never splits.
+fn preview(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// Post time (unix seconds) in the RFC 3339 form other tools use.
+fn post_date(taken_at: i64) -> String {
+    rfc3339(taken_at.saturating_mul(1_000_000))
+}
+
+/// Where a `list_posts` page starts: the grid position before it, how many
+/// posts of the Instagram page were already shown, and Instagram's cursor for
+/// that page (`None` for the first). Handed out as `offset:skip:cursor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridCursor {
+    offset: usize,
+    skip: usize,
+    ig: Option<String>,
+}
+
+impl GridCursor {
+    fn parse(raw: Option<&str>) -> Result<GridCursor> {
+        let Some(raw) = raw.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Ok(GridCursor { offset: 0, skip: 0, ig: None });
+        };
+        let bad = || Error::Invalid("cursor must be a next_cursor that list_posts returned".into());
+        let mut parts = raw.splitn(3, ':');
+        let offset = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let skip = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let ig = parts.next().ok_or_else(bad)?;
+        Ok(GridCursor { offset, skip, ig: (!ig.is_empty()).then(|| ig.to_string()) })
+    }
+
+    fn encode(&self) -> String {
+        format!("{}:{}:{}", self.offset, self.skip, self.ig.as_deref().unwrap_or(""))
+    }
+}
+
+fn post_summary(p: &Post, position: usize) -> PostSummary {
+    PostSummary {
+        position,
+        pinned: p.pinned,
+        code: p.code.clone(),
+        link: post_link(&p.code),
+        kind: p.kind,
+        date: post_date(p.taken_at),
+        caption: p.caption.as_deref().map(|c| preview(c, CAPTION_PREVIEW)),
+        like_count: p.like_count,
+        comment_count: p.comment_count,
+        items: p.items.len(),
+    }
+}
+
+fn post_link(code: &str) -> String {
+    PostCode::new(code).map_or_else(|_| format!("https://www.instagram.com/p/{code}/"), |c| c.link())
 }
 
 fn check_len(what: &str, body: &str, max: usize) -> Result<()> {
@@ -202,9 +340,10 @@ impl Actions {
         queue: Arc<SendQueue>,
         whisper: Arc<dyn Transcriber>,
         timer: Arc<dyn Timer>,
+        media_root: PathBuf,
     ) -> Actions {
-        let dir = Directory::new(api.clone(), store.clone());
-        Actions { api, store, me, dir, queue, whisper, timer }
+        let dir = Directory::new(api.clone(), store.clone(), me.clone());
+        Actions { api, store, me, dir, queue, whisper, timer, media: MediaStore::new(media_root) }
     }
 
     pub fn me(&self) -> &Me {
@@ -219,15 +358,31 @@ impl Actions {
         self.dir.resolve_one(query, self.now()).await
     }
 
+    /// A chat with another person: the self-chat is refused.
+    async fn peer_chat(&self, query: &str) -> Result<CachedThread> {
+        let c = self.chat(query).await?;
+        not_self(&c)?;
+        Ok(c)
+    }
+
+    fn thread_name(&self, t: &Thread) -> String {
+        self.dir.cached(t).map_or_else(|| t.id.clone(), |c| display_name(&c))
+    }
+
     fn candidate(&self, t: Thread) -> Result<Candidate> {
         Ok(Candidate { state: self.store.thread_state(&t.id)?, label: self.store.label(&t.id)?, thread: t })
     }
 
     fn summary(&self, c: Candidate) -> ChatSummary {
+        let username = match (&c.thread.peer, c.thread.is_self) {
+            (_, true) => self.me.username.clone(),
+            (Some(p), false) => p.username.clone(),
+            (None, false) => String::new(),
+        };
         ChatSummary {
             id: c.thread.id.clone(),
-            name: thread_name(&c.thread),
-            username: c.thread.peer.as_ref().map(|p| p.username.clone()).unwrap_or_default(),
+            name: self.thread_name(&c.thread),
+            username,
             last_activity: rfc3339(c.thread.last_activity_ts),
             last_from_me: c.thread.last_item_from_me,
             unread: c.thread.unread,
@@ -235,6 +390,7 @@ impl Actions {
             category: c.state.category,
             label: c.label,
             link: c.thread.web_id.as_deref().map(web_link),
+            is_self: c.thread.is_self,
         }
     }
 
@@ -243,7 +399,7 @@ impl Actions {
     fn summaries(&self, threads: Vec<Thread>, query: Option<&str>, category: Option<&str>) -> Result<Vec<ChatSummary>> {
         let mut out = Vec::new();
         for t in threads {
-            let named = query.is_none_or(|q| thread_matches(&t, q));
+            let named = query.is_none_or(|q| thread_matches(&t, &self.thread_name(&t), q));
             let s = self.summary(self.candidate(t)?);
             let shown = if query.is_some() { named } else { !s.muted };
             if shown && category.is_none_or(|c| s.category == c) {
@@ -253,7 +409,8 @@ impl Actions {
         Ok(out)
     }
 
-    /// Recent 1:1 chats, newest first. Muted ones only show when searched for.
+    /// Recent 1:1 chats (and the self-chat, marked), newest first. Muted ones
+    /// only show when searched for.
     /// A query that matches none of them looks further: one thread by id or
     /// link, otherwise older chats and Instagram's people search.
     pub async fn list_chats(
@@ -356,7 +513,7 @@ impl Actions {
     }
 
     fn pending_entry(&self, t: &Thread) -> PendingEntry {
-        let name = thread_name(t);
+        let name = self.thread_name(t);
         PendingEntry {
             id: t.id.clone(),
             name,
@@ -459,13 +616,13 @@ impl Actions {
         if !valid_category(category) {
             return Err(Error::Invalid("category must match ^[a-z0-9_-]{1,32}$".into()));
         }
-        let c = self.chat(chat).await?;
+        let c = self.peer_chat(chat).await?;
         self.store.set_category(&c.thread_id, category)?;
         Ok(Saved { ok: true })
     }
 
     pub async fn get_voice(&self, chat: &str) -> Result<VoiceReport> {
-        let c = self.chat(chat).await?;
+        let c = self.peer_chat(chat).await?;
         let now = self.now();
         let context = voice_context(&self.store, &c.thread_id, now)?;
         let mut report = VoiceReport { my_messages_in_chat: None, my_messages_in_category: None, context };
@@ -493,7 +650,7 @@ impl Actions {
         let now = self.now();
         match (chat, category) {
             (Some(chat), None) => {
-                let c = self.chat(chat).await?;
+                let c = self.peer_chat(chat).await?;
                 own_messages(self.api.as_ref(), &self.store, &c.thread_id, limit, now).await
             }
             (None, Some(cat)) if valid_category(cat) => {
@@ -515,7 +672,7 @@ impl Actions {
 
     pub async fn save_chat_notes(&self, chat: &str, body: &str) -> Result<Saved> {
         check_len("notes", body, CHAT_NOTES_MAX)?;
-        let c = self.chat(chat).await?;
+        let c = self.peer_chat(chat).await?;
         self.store.save_notes(&c.thread_id, body, self.now())?;
         Ok(Saved { ok: true })
     }
@@ -539,6 +696,95 @@ impl Actions {
         let name = audio_file_name(&audio);
         let text = self.whisper.transcribe(audio, name).await?;
         Ok(Transcript { chat: display_name(&c), item_id: m.id, duration: m.duration_ms.map(duration), text })
+    }
+
+    /// Up to `limit` posts of a profile's grid, numbered as the app shows it
+    /// (pinned first), positions continuing across pages through the cursor.
+    /// One Instagram grid page per call: a cursor that resumes mid-page
+    /// re-reads that page and skips what was already shown.
+    pub async fn list_posts(&self, user: &str, limit: usize, cursor: Option<&str>) -> Result<PostList> {
+        let username = profile_username(user)?;
+        let at = GridCursor::parse(cursor)?;
+        let limit = limit.clamp(1, POSTS_PAGE);
+        let page = self
+            .api
+            .user_posts(&username, at.ig.as_deref())
+            .await?
+            .ok_or_else(|| Error::Invalid(format!("Instagram has no account @{username}")))?;
+        if page.posts.is_empty() && at.ig.is_none() {
+            // Only now: an extra paced call on every listing would be waste.
+            self.refuse_if_hidden(&username).await?;
+        }
+        let shown: Vec<PostSummary> = page
+            .posts
+            .iter()
+            .skip(at.skip)
+            .take(limit)
+            .enumerate()
+            .map(|(i, p)| post_summary(p, at.offset + i + 1))
+            .collect();
+        let offset = at.offset + shown.len();
+        let skip = at.skip + shown.len();
+        let next = if skip < page.posts.len() {
+            Some(GridCursor { offset, skip, ig: at.ig })
+        } else {
+            page.next_cursor.map(|c| GridCursor { offset, skip: 0, ig: Some(c) })
+        };
+        Ok(PostList { user: username, posts: shown, next_cursor: next.map(|c| c.encode()) })
+    }
+
+    /// An empty grid is either really empty or a private account the user
+    /// doesn't follow; the profile tells which.
+    async fn refuse_if_hidden(&self, username: &str) -> Result<()> {
+        match self.api.profile(username).await? {
+            Some(p) if p.is_private && !p.following => Err(Error::Invalid(format!(
+                "@{username} is a private account you don't follow: its posts aren't visible"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// A post in full by link or code. With `download`, its images (and each
+    /// video's cover, never the video) are saved under the media folder, or
+    /// reused when already there, and their paths returned.
+    pub async fn get_post(&self, post: &str, download: bool) -> Result<PostReport> {
+        let code = parse_post_ref(post)?;
+        let p = self.api.post(code.as_str()).await?.ok_or_else(|| {
+            Error::Invalid(format!("post {code} not found (deleted, or from a private account you don't follow)"))
+        })?;
+        let mut items = Vec::with_capacity(p.items.len());
+        for (i, item) in p.items.iter().enumerate() {
+            let index = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            let path = if download { self.download_item(&code, index, item).await? } else { None };
+            items.push(PostItemReport {
+                index,
+                is_video: item.is_video,
+                duration_secs: item.duration_ms.filter(|_| item.is_video).map(|ms| (ms + 500) / 1000),
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+            });
+        }
+        Ok(PostReport {
+            link: code.link(),
+            code: code.as_str().to_string(),
+            author: p.author,
+            date: post_date(p.taken_at),
+            kind: p.kind,
+            caption: p.caption,
+            like_count: p.like_count,
+            comment_count: p.comment_count,
+            items,
+        })
+    }
+
+    async fn download_item(&self, code: &PostCode, index: u32, item: &MediaItem) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.media.find(code, index)? {
+            return Ok(Some(path));
+        }
+        let Some(url) = &item.image_url else {
+            return Ok(None);
+        };
+        let bytes = self.api.fetch_media(url, IMAGE_CAP).await?;
+        Ok(Some(self.media.save_image(code, index, &bytes)?))
     }
 
     async fn find_item(&self, thread_id: &str, item_id: &str) -> Result<Message> {

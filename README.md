@@ -13,7 +13,10 @@ Sibling of paperplane (Telegram), wasap (WhatsApp) and slackline (Slack).
 - `get_pending`: one-on-one chats where the other person wrote last, newest first, minus the ones you muted or labeled.
 - `get_pending` and `list_chats` can be filtered by category (e.g. `dating`).
 - Read any chat by `@username`, part of a name, or its `instagram.com/direct/t/…` link. A name that isn't among the recent chats is looked for in about 235 older chats and in Instagram's people search. Reels, posts, stories, GIFs, images and voice notes show as short markers.
+- Your chat with yourself (where you save reels and posts) is a normal readable chat named `me` (or your own `@username`). `list_chats` marks it, and it never shows up in `get_pending`.
 - `search_people` finds accounts by name or username; `get_profile` shows one profile (name, bio, followers, following, posts).
+- `list_posts` lists a profile's posts as the app's grid shows them (numbered, pinned posts flagged, captions cut short, likes and comments), 12 at a time.
+- `get_post` shows one post or reel in full by link or code. With `download`, it saves the images (and video cover images, never video) to `~/.insta/media/<code>/` so Claude can look at them. Downloads are deleted after 30 days.
 - Send replies as you, only after you approve the exact text. Sends are **queued**: the first goes at once, then one every 20–60 s (random), at most 30 per hour. `send_status` shows how each one went.
 - Labels: `done`, `waiting` (both cleared by their next message) and `snoozed` (until a time). Watch levels: `normal` / `muted`.
 - Voice: Claude learns how you write per category of chat (friends, work...) and per chat, from your own messages fetched live, and saves a short style description. It refreshes it when it goes stale.
@@ -25,6 +28,7 @@ Reading through insta never marks anything seen. Instagram shows "Seen" to the o
 
 - `~/.insta/` (override with `INSTA_HOME`), mode 0700:
   - `insta.db` (mode 0600): watch levels, categories, labels, a cache of who each chat is with, voice profiles and notes (style descriptions Claude wrote), and the ids and times of your own messages. **No message text.**
+  - `media/<post code>/` (0700, files 0600): post images `get_post` downloaded on request. Deleted after 30 days, when the daemon starts. Video is never saved.
   - `config.json` (optional): `{"port": 7780}`.
   - `style.md` (optional): your writing style, appended to the instructions Claude gets. Re-read on every new session, no restart needed.
 - The OS keyring, service `insta`: the three Instagram cookies, the MCP bearer token and (optionally) your OpenAI API key.

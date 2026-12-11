@@ -416,3 +416,160 @@ async fn profile_reads_the_id_from_the_page_then_queries_it() {
     let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
     assert_eq!(posts, 1, "no profile query without an id, nothing for an invalid name");
 }
+
+fn post_media(code: &str) -> Value {
+    json!({"pk": "1000000000000000001", "code": code, "media_type": 1, "taken_at": 1,
+        "user": {"pk": "1001", "username": "ana", "full_name": "Ana"},
+        "image_versions2": {"candidates": [{"url": "https://scontent.cdninstagram.com/v/fake.jpg?oe=1", "width": 1, "height": 1}]}})
+}
+
+fn posts_connection(code: &str, next: bool) -> Value {
+    json!({"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
+        "edges": [{"node": post_media(code)}],
+        "page_info": {"end_cursor": "CUR2", "has_next_page": next}}}})
+}
+
+fn vars_of(req: &Request) -> Value {
+    serde_json::from_str(&form(req)["variables"]).unwrap()
+}
+
+const POST_FLAGS: [(&str, bool); 7] = [
+    ("PolarisLegalReportEnabled", false),
+    ("PolarisAdDebugToolEnabled", false),
+    ("PolarisShortDramaEnabled", true),
+    ("PolarisProductTagIndicatorEnabled", false),
+    ("PolarisLinksInMediaEnabled", false),
+    ("PolarisThreadsStyleCommentsEnabled", false),
+    ("PolarisMultiCaptionCarouselEnabled", true),
+];
+
+const GRID_FLAGS: [(&str, bool); 7] = [
+    ("PolarisProductTagIndicatorEnabled", false),
+    ("PolarisLinksInMediaEnabled", false),
+    ("PolarisMultiCaptionCarouselEnabled", true),
+    ("PolarisShortDramaEnabled", true),
+    ("PolarisSEOIsCrawler", false),
+    ("PolarisThreadsStyleCommentsEnabled", false),
+    ("PolarisReelsRecoDebugOverlayEnabled", false),
+];
+
+fn assert_flags(vars: &Value, flags: &[(&str, bool)]) {
+    for (name, value) in flags {
+        assert_eq!(vars[format!("__relay_internal__pv__{name}relayprovider")], *value, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn post_sends_the_captured_variables() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    mount_op(
+        &server,
+        POST,
+        json!({"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [post_media("P001")]}}}),
+    )
+    .await;
+    let p = api(&server).post("P001").await.unwrap().unwrap();
+    assert_eq!((p.code.as_str(), p.author.username.as_str()), ("P001", "ana"));
+    let reqs = server.received_requests().await.unwrap();
+    let req = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
+    let f = form(req);
+    assert_eq!((f["doc_id"].as_str(), f["fb_api_req_friendly_name"].as_str()), (POST.doc_id, POST.name));
+    assert_eq!((POST.name, POST.doc_id), ("PolarisPostRootQuery", "29449182124741650"));
+    let vars = vars_of(req);
+    assert_eq!(vars["shortcode"], "P001");
+    assert_eq!(vars["include_longform_landscape_cover"], false);
+    assert_flags(&vars, &POST_FLAGS);
+    assert_eq!(vars.as_object().unwrap().len(), 9, "exactly what the web client sends");
+}
+
+#[tokio::test]
+async fn user_posts_first_page_then_cursor_page() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    mount_op(&server, USER_POSTS, posts_connection("P001", true)).await;
+    mount_op(&server, USER_POSTS_PAGE, posts_connection("P002", false)).await;
+    let a = api(&server);
+    let first = a.user_posts("ana", None).await.unwrap().unwrap();
+    assert_eq!(first.posts[0].code, "P001");
+    assert_eq!(first.next_cursor.as_deref(), Some("CUR2"));
+    let second = a.user_posts("ana", first.next_cursor.as_deref()).await.unwrap().unwrap();
+    assert_eq!((second.posts[0].code.as_str(), second.next_cursor), ("P002", None));
+
+    let reqs = server.received_requests().await.unwrap();
+    let posts: Vec<&Request> = reqs.iter().filter(|r| r.method.as_str() == "POST").collect();
+    assert_eq!(posts.len(), 2);
+    let (f1, f2) = (form(posts[0]), form(posts[1]));
+    assert_eq!((USER_POSTS.name, USER_POSTS.doc_id), ("PolarisProfilePostsQuery", "30256722173933552"));
+    assert_eq!(
+        (USER_POSTS_PAGE.name, USER_POSTS_PAGE.doc_id),
+        ("PolarisProfilePostsTabContentQuery_connection", "29992045333816371")
+    );
+    assert_eq!((f1["doc_id"].as_str(), f1["fb_api_req_friendly_name"].as_str()), (USER_POSTS.doc_id, USER_POSTS.name));
+    assert_eq!(
+        (f2["doc_id"].as_str(), f2["fb_api_req_friendly_name"].as_str()),
+        (USER_POSTS_PAGE.doc_id, USER_POSTS_PAGE.name)
+    );
+
+    let v1 = vars_of(posts[0]);
+    assert_eq!(v1["username"], "ana");
+    assert_eq!(
+        v1["data"],
+        json!({"count": 12, "include_reel_media_seen_timestamp": true, "include_relationship_info": true,
+               "latest_besties_reel_media": true, "latest_reel_media": true})
+    );
+    assert_flags(&v1, &GRID_FLAGS);
+    assert_eq!(v1.as_object().unwrap().len(), 9);
+    assert!(v1.get("after").is_none(), "the first page has no pagination fields");
+
+    let v2 = vars_of(posts[1]);
+    assert_eq!((&v2["data"], &v2["username"]), (&v1["data"], &v1["username"]));
+    assert_flags(&v2, &GRID_FLAGS);
+    for (k, v) in [
+        ("after", json!("CUR2")),
+        ("before", Value::Null),
+        ("first", json!(12)),
+        ("last", Value::Null),
+        ("include_multi_captions", json!(true)),
+        ("pass_links_in_media_enabled", json!(false)),
+        ("pass_product_tag_indicator_enabled", json!(false)),
+    ] {
+        assert_eq!(v2.get(k), Some(&v), "{k}");
+    }
+    assert_eq!(v2.as_object().unwrap().len(), 16, "the first page's 9 plus 7");
+}
+
+#[tokio::test]
+async fn field_exception_means_no_post_or_account() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    let missing =
+        json!({"errors": [{"message": "execution error: field_exception", "severity": "CRITICAL"}], "data": null});
+    mount_op(&server, POST, missing.clone()).await;
+    mount_op(&server, USER_POSTS, missing).await;
+    let a = api(&server);
+    assert_eq!(a.post("P404").await.unwrap(), None);
+    assert_eq!(a.user_posts("nobody", None).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn other_lookup_errors_keep_their_meaning() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    mount_op(&server, POST, json!({"errors": [{"message": "missing_required_variable_value"}], "data": null})).await;
+    mount_op(&server, USER_POSTS, json!({"message": "checkpoint_required", "status": "fail"})).await;
+    let a = api(&server);
+    assert!(matches!(a.post("P001").await, Err(IgError::Http(_))));
+    assert_eq!(a.user_posts("ana", None).await, Err(IgError::Challenge));
+}
+
+#[tokio::test]
+async fn user_posts_refuses_an_invalid_username_without_calling() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    let a = api(&server);
+    for bad in ["", "../direct", "Ana", "a b"] {
+        assert!(matches!(a.user_posts(bad, None).await, Err(IgError::Decode(_))), "{bad}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

@@ -13,7 +13,9 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::api::{IgResult, InstagramApi};
-use super::types::{Credentials, IgError, InboxPage, Me, Profile, SentMessage, Thread, ThreadPage, UserHit};
+use super::types::{
+    Credentials, IgError, InboxPage, Me, Post, PostPage, Profile, SentMessage, Thread, ThreadPage, UserHit,
+};
 use super::wire::{self, Viewer};
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -45,6 +47,13 @@ pub const THREAD_DETAIL: Op = Op { name: "IGDThreadDetailQuery", doc_id: "286552
 pub const SEND_TEXT: Op = Op { name: "IGDirectTextSendMutation", doc_id: "28737274835943013" };
 pub const MARK_SEEN: Op = Op { name: "useIGDMarkThreadAsReadMutation", doc_id: "27399783383056109" };
 pub const PROFILE: Op = Op { name: "PolarisProfilePageContentQuery", doc_id: "40158838120366999" };
+pub const POST: Op = Op { name: "PolarisPostRootQuery", doc_id: "29449182124741650" };
+pub const USER_POSTS: Op = Op { name: "PolarisProfilePostsQuery", doc_id: "30256722173933552" };
+pub const USER_POSTS_PAGE: Op =
+    Op { name: "PolarisProfilePostsTabContentQuery_connection", doc_id: "29992045333816371" };
+
+/// Posts per grid page, as the web client asks for them.
+const POSTS_PAGE_SIZE: u32 = 12;
 
 /// The DM search box's people lookup (a REST call, not GraphQL).
 const SEARCH_PATH: &str = "/api/v1/direct_v2/ranked_recipients/";
@@ -248,6 +257,37 @@ impl HttpInstagram {
     /// `fb_dtsg`, so reads refetch it once. Sends don't (`retry_on_html`
     /// false): a second attempt of a mutation is never automatic.
     async fn graphql(&self, op: Op, vars: Value, retry_on_html: bool) -> IgResult<Value> {
+        let (status, body) = self.graphql_body(op, &vars, retry_on_html).await?;
+        if let Some(err) = wire::graphql_error(&body) {
+            return Err(err);
+        }
+        graphql_status(op, status)?;
+        Ok(body)
+    }
+
+    /// A read that looks something up by code or username: `field_exception`
+    /// is Instagram's "no such post / account", so it becomes `None`. A
+    /// challenge, logout or rate limit still wins over it.
+    async fn graphql_lookup(&self, op: Op, vars: Value) -> IgResult<Option<Value>> {
+        let (status, body) = self.graphql_body(op, &vars, true).await?;
+        let err = wire::graphql_error(&body);
+        if let Some(e) = &err
+            && !matches!(e, IgError::Http(_))
+        {
+            return Err(e.clone());
+        }
+        if wire::is_field_exception(&body) {
+            return Ok(None);
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        graphql_status(op, status)?;
+        Ok(Some(body))
+    }
+
+    /// The POST itself and the HTML retry; callers classify the JSON.
+    async fn graphql_body(&self, op: Op, vars: &Value, retry_on_html: bool) -> IgResult<(reqwest::StatusCode, Value)> {
         let attempts = if retry_on_html { 2 } else { 1 };
         for attempt in 1..=attempts {
             let dtsg = self.dtsg().await?;
@@ -276,15 +316,7 @@ impl HttpInstagram {
             let text = resp.text().await.map_err(http_err)?;
             tracing::debug!(op = op.name, status = status.as_u16(), "instagram call");
             match serde_json::from_str::<Value>(text.trim_start_matches("for (;;);")) {
-                Ok(body) => {
-                    if let Some(err) = wire::graphql_error(&body) {
-                        return Err(err);
-                    }
-                    if !status.is_success() {
-                        return Err(IgError::Http(format!("{} returned {status}", op.name)));
-                    }
-                    return Ok(body);
-                }
+                Ok(body) => return Ok((status, body)),
                 Err(_) if attempt < attempts => {
                     self.cache.lock().await.dtsg = None;
                 }
@@ -358,6 +390,10 @@ fn check_landing(resp: &reqwest::Response) -> IgResult<()> {
     Ok(())
 }
 
+fn graphql_status(op: Op, status: reqwest::StatusCode) -> IgResult<()> {
+    if status.is_success() { Ok(()) } else { Err(IgError::Http(format!("{} returned {status}", op.name))) }
+}
+
 /// Never let a URL (signed CDN links, query strings) reach an error or a log.
 fn http_err(e: reqwest::Error) -> IgError {
     IgError::Http(e.without_url().to_string())
@@ -384,6 +420,53 @@ fn profile_vars(user_id: &str) -> Value {
         "__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider": true,
         "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": true,
     })
+}
+
+/// `PolarisPostRootQuery`. Every flag is required (`{shortcode}` alone →
+/// `missing_required_variable_value`); the values are what the web client sends.
+fn post_vars(code: &str) -> Value {
+    json!({
+        "include_longform_landscape_cover": false, "shortcode": code,
+        "__relay_internal__pv__PolarisLegalReportEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisAdDebugToolEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": true,
+        "__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider": true,
+    })
+}
+
+/// The grid's first page (`PolarisProfilePostsQuery`), or with a cursor the
+/// next one (`PolarisProfilePostsTabContentQuery_connection`), which sends
+/// the same variables plus its pagination fields.
+fn user_posts_request(username: &str, cursor: Option<&str>) -> (Op, Value) {
+    let mut vars = json!({
+        "data": {
+            "count": POSTS_PAGE_SIZE, "include_reel_media_seen_timestamp": true,
+            "include_relationship_info": true, "latest_besties_reel_media": true, "latest_reel_media": true,
+        },
+        "username": username,
+        "__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider": true,
+        "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": true,
+        "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false,
+        "__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider": false,
+    });
+    let Some(after) = cursor else {
+        return (USER_POSTS, vars);
+    };
+    let next = json!({
+        "after": after, "before": null, "first": POSTS_PAGE_SIZE, "last": null,
+        "include_multi_captions": true, "pass_links_in_media_enabled": false,
+        "pass_product_tag_indicator_enabled": false,
+    });
+    if let (Some(v), Value::Object(extra)) = (vars.as_object_mut(), next) {
+        v.extend(extra);
+    }
+    (USER_POSTS_PAGE, vars)
 }
 
 /// Instagram usernames: letters, digits, `.` and `_`, up to 30. Checked here
@@ -536,6 +619,26 @@ impl InstagramApi for HttpInstagram {
             .filter(|v| !v.is_null())
             .map(|_| ())
             .ok_or_else(|| IgError::Decode("mark seen: no response object".into()))
+    }
+
+    async fn post(&self, code: &str) -> IgResult<Option<Post>> {
+        // The code travels inside the JSON variables, never a URL, and the
+        // domain validated it already.
+        match self.graphql_lookup(POST, post_vars(code)).await? {
+            Some(body) => wire::parse_post_query(&body),
+            None => Ok(None),
+        }
+    }
+
+    async fn user_posts(&self, username: &str, cursor: Option<&str>) -> IgResult<Option<PostPage>> {
+        if !valid_username(username) {
+            return Err(IgError::Decode(format!("'{username}' is not an Instagram username")));
+        }
+        let (op, vars) = user_posts_request(username, cursor.filter(|c| !c.is_empty()));
+        match self.graphql_lookup(op, vars).await? {
+            Some(body) => wire::parse_post_page(&body).map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn fetch_media(&self, url: &str, max_bytes: usize) -> IgResult<Vec<u8>> {

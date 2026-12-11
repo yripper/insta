@@ -70,3 +70,11 @@ fn snooze_survives_new_messages_until_its_time() {
     no_time.label = label(LabelKind::Snoozed, 10, None);
     assert!(is_pending(&no_time, NOW));
 }
+
+#[test]
+fn the_self_chat_is_never_pending() {
+    let mut t = crate::ig::fake::self_chat("TH050", 60, false);
+    t.unread = true;
+    let c = Candidate { thread: t, state: ThreadState::default(), label: None };
+    assert!(select_pending(vec![c], NOW).is_empty());
+}

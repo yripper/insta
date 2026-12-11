@@ -3,6 +3,7 @@
 //! `insta login` works without restarting the daemon. After a challenge it
 //! refuses to touch Instagram at all until `insta login` clears the flag.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -58,6 +59,7 @@ pub struct AppState {
     queue: Arc<SendQueue>,
     whisper: Arc<dyn Transcriber>,
     timer: Arc<dyn Timer>,
+    media: PathBuf,
     session: RwLock<Session>,
 }
 
@@ -68,6 +70,8 @@ pub struct Deps {
     pub queue: Arc<SendQueue>,
     pub whisper: Arc<dyn Transcriber>,
     pub timer: Arc<dyn Timer>,
+    /// `Paths::media`, where get_post saves post images.
+    pub media: PathBuf,
 }
 
 impl AppState {
@@ -79,6 +83,7 @@ impl AppState {
             queue: d.queue,
             whisper: d.whisper,
             timer: d.timer,
+            media: d.media,
             session: RwLock::new(Session::NeedsLogin),
         }
     }
@@ -111,6 +116,7 @@ impl AppState {
             self.queue.clone(),
             self.whisper.clone(),
             self.timer.clone(),
+            self.media.clone(),
         ));
         *guard = Session::Ready(actions.clone());
         tracing::info!("instagram session ready");

@@ -51,6 +51,9 @@ const MIGRATIONS: &[&str] = &[
     );",
     // The id in instagram.com/direct/t/<id> links (Instagram's thread_key).
     "ALTER TABLE thread_cache ADD COLUMN web_id TEXT;",
+    // The user's chat with themselves: cached so it can be read, but kept out
+    // of voice samples and counts.
+    "ALTER TABLE thread_cache ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

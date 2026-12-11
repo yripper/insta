@@ -1,6 +1,6 @@
 use super::*;
-use crate::ig::fake::{FakeData, FakeInstagram, dm, group, hit, user};
-use crate::ig::types::IgError;
+use crate::ig::fake::{FakeData, FakeInstagram, ME_ID, dm, group, hit, me, self_chat, user};
+use crate::ig::types::{IgError, Me};
 
 fn c(id: &str, username: &str, full: &str) -> CachedThread {
     CachedThread {
@@ -9,6 +9,7 @@ fn c(id: &str, username: &str, full: &str) -> CachedThread {
         username: username.into(),
         full_name: full.into(),
         web_id: Some(format!("W{id}")),
+        is_self: false,
         fetched_at: 0,
     }
 }
@@ -55,8 +56,8 @@ fn empty_and_unknown_queries_are_none() {
 
 #[test]
 fn groups_are_not_cached_and_names_display() {
-    assert_eq!(to_cached(&group("TH009", 1), 5), None);
-    let t = to_cached(&dm("TH001", user("U001", "ana", "Ana Example"), 1, false), 5).unwrap();
+    assert_eq!(to_cached(&group("TH009", 1), &me(), 5), None);
+    let t = to_cached(&dm("TH001", user("U001", "ana", "Ana Example"), 1, false), &me(), 5).unwrap();
     assert_eq!(t.fetched_at, 5);
     assert_eq!(display_name(&t), "@ana (Ana Example)");
     assert_eq!(display_name(&c("TH003", "bo_x", "")), "@bo_x");
@@ -70,7 +71,7 @@ async fn refresh_pages_inbox_and_keeps_only_one_to_one() {
     threads.insert(1, group("TH900", 99));
     let api = Arc::new(FakeInstagram::new(FakeData { threads, ..Default::default() }));
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let dir = Directory::new(api.clone(), store.clone());
+    let dir = Directory::new(api.clone(), store.clone(), me());
     let got = dir.refresh(1_000).await.unwrap();
     assert_eq!(got.len(), 25);
     assert_eq!(api.count("inbox"), 2);
@@ -84,7 +85,7 @@ async fn resolve_uses_cache_within_ttl_and_refreshes_once_on_miss() {
         ..Default::default()
     }));
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let dir = Directory::new(api.clone(), store);
+    let dir = Directory::new(api.clone(), store, me());
     assert_eq!(dir.resolve_one("ana", 1_000).await.unwrap().thread_id, "TH001");
     assert_eq!(dir.resolve_one("@ana", 1_010).await.unwrap().thread_id, "TH001");
     assert_eq!(api.count("inbox"), 1, "second lookup is served from cache");
@@ -105,7 +106,7 @@ fn many(n: usize) -> Vec<Thread> {
 fn dir_with(d: FakeData) -> (Arc<FakeInstagram>, Arc<Store>, Directory) {
     let api = Arc::new(FakeInstagram::new(d));
     let store = Arc::new(Store::open_in_memory().unwrap());
-    (api.clone(), store.clone(), Directory::new(api, store))
+    (api.clone(), store.clone(), Directory::new(api, store, me()))
 }
 
 #[test]
@@ -215,7 +216,71 @@ async fn ambiguous_error_lists_candidates_with_ids() {
         ],
         ..Default::default()
     }));
-    let dir = Directory::new(api, Arc::new(Store::open_in_memory().unwrap()));
+    let dir = Directory::new(api, Arc::new(Store::open_in_memory().unwrap()), me());
     let e = dir.resolve_one("an", 1_000).await.unwrap_err().to_string();
     assert!(e.contains("@ana (TH001)") && e.contains("@anabel (TH002)"), "{e}");
+}
+
+fn selfuser() -> Me {
+    Me { user_id: ME_ID.into(), username: "selfuser".into() }
+}
+
+#[test]
+fn the_self_chat_is_cached_under_the_users_own_name() {
+    let t = to_cached(&self_chat("TH050", 1, true), &selfuser(), 5).unwrap();
+    assert!(t.is_self);
+    assert_eq!((t.peer_id.as_str(), t.username.as_str()), (ME_ID, "selfuser"));
+    assert_eq!(display_name(&t), "me (@selfuser)");
+    let fallback = Me { user_id: ME_ID.into(), username: ME_ID.into() };
+    assert_eq!(display_name(&to_cached(&self_chat("TH050", 1, true), &fallback, 5).unwrap()), "me");
+    let mut peerless = dm("TH051", user("U001", "ana", ""), 1, false);
+    peerless.peer = None;
+    assert_eq!(to_cached(&peerless, &selfuser(), 5), None, "only the self-chat may lack a peer");
+}
+
+#[test]
+fn me_names_only_the_self_chat_never_a_name_containing_it() {
+    let mut cache = vec![c("TH001", "james", "James Example"), c("TH002", "mel", "")];
+    assert_eq!(resolve("me", &cache), Resolved::None);
+    assert_eq!(resolve("ME", &cache), Resolved::None);
+    cache.push(to_cached(&self_chat("TH050", 1, true), &selfuser(), 0).unwrap());
+    assert_eq!(ids(resolve("me", &cache)), ["TH050"]);
+    assert_eq!(ids(resolve(" Me ", &cache)), ["TH050"]);
+    assert_eq!(ids(resolve("@selfuser", &cache)), ["TH050"]);
+}
+
+#[tokio::test]
+async fn refresh_keeps_the_self_chat_and_me_resolves_to_it() {
+    let threads = vec![dm("TH001", user("U001", "james", ""), 20, false), self_chat("TH050", 10, true)];
+    let api = Arc::new(FakeInstagram::new(FakeData { threads, ..Default::default() }));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let dir = Directory::new(api.clone(), store.clone(), selfuser());
+    assert_eq!(dir.refresh(1_000).await.unwrap().len(), 2);
+    assert!(store.cached_threads().unwrap().iter().any(|t| t.thread_id == "TH050" && t.is_self));
+    assert_eq!(dir.resolve_one("me", 1_010).await.unwrap().thread_id, "TH050");
+}
+
+#[tokio::test]
+async fn an_old_self_chat_opens_by_link_while_groups_are_still_refused() {
+    let mut threads = many(80);
+    let mut me_chat = self_chat("TH090", 1, true);
+    me_chat.web_id = Some("2090".into());
+    let mut g = group("TH900", 1);
+    g.web_id = Some("2900".into());
+    threads.extend([me_chat, g]);
+    let (api, store, dir) = dir_with(FakeData { threads, ..Default::default() });
+    let c = dir.resolve_one("https://www.instagram.com/direct/t/2090/", 1_000).await.unwrap();
+    assert_eq!(c.thread_id, "TH090");
+    assert!(c.is_self, "not refused as a group");
+    assert_eq!(api.count("thread_info 2090"), 1);
+    assert!(store.cached_threads().unwrap().iter().any(|t| t.thread_id == "TH090" && t.is_self));
+    let err = dir.resolve_one("/direct/t/2900/", 1_010).await.unwrap_err().to_string();
+    assert!(err.contains("group"), "{err}");
+}
+
+#[tokio::test]
+async fn a_missing_self_chat_is_not_found_without_searching_people() {
+    let (api, _, dir) = dir_with(FakeData { threads: many(3), ..Default::default() });
+    assert!(matches!(dir.resolve_one("me", 1_000).await, Err(Error::NotFound(_))));
+    assert_eq!(api.count("search_users"), 0);
 }

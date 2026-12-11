@@ -10,6 +10,7 @@ fn cached(id: &str, user: &str, at: i64) -> CachedThread {
         username: user.into(),
         full_name: format!("{user} name"),
         web_id: None,
+        is_self: false,
         fetched_at: at,
     }
 }
@@ -161,4 +162,39 @@ fn a_version_one_database_gains_the_web_id_column() {
     let s = Store::open(&path).unwrap();
     let all = s.cached_threads().unwrap();
     assert_eq!((all[0].thread_id.as_str(), all[0].web_id.as_deref()), ("TH001", None));
+}
+
+#[test]
+fn a_version_two_database_gains_is_self_and_it_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_cache (thread_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL, username TEXT NOT NULL,
+             full_name TEXT NOT NULL, fetched_at INTEGER NOT NULL, web_id TEXT);
+             INSERT INTO thread_cache VALUES ('TH001', 'U001', 'ana', '', 5, NULL);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert!(!s.cached_threads().unwrap()[0].is_self, "existing rows are chats with people");
+    let mut me = cached("TH000", "me", 10);
+    me.is_self = true;
+    s.put_threads(&[me]).unwrap();
+    let all = s.cached_threads().unwrap();
+    assert!(all.iter().find(|t| t.thread_id == "TH000").unwrap().is_self);
+}
+
+#[test]
+fn the_self_chat_is_kept_out_of_category_samples_and_counts() {
+    let s = Store::open_in_memory().unwrap();
+    let mut me = cached("TH000", "me", 30);
+    me.is_self = true;
+    s.put_threads(&[me, cached("TH001", "a", 10), cached("TH002", "b", 20)]).unwrap();
+    assert_eq!(s.threads_in_category("general", "TH001", 3).unwrap(), ["TH002"]);
+    s.record_own_activity("TH000", &[("I001".into(), NOW * 1_000_000)], NOW).unwrap();
+    s.record_own_activity("TH002", &[("I002".into(), NOW * 1_000_000)], NOW).unwrap();
+    assert_eq!(s.own_count_in_category("general", NOW - DAY).unwrap(), 1);
 }
