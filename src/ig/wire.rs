@@ -6,7 +6,8 @@
 use serde_json::Value;
 
 use super::types::{
-    IgError, InboxPage, Message, MessageKind, Micros, Profile, SentMessage, Thread, ThreadPage, User, UserHit,
+    IgError, InboxPage, MediaItem, Message, MessageKind, Micros, Post, PostKind, PostPage, Profile, SentMessage,
+    Thread, ThreadPage, User, UserHit,
 };
 
 const WEB: &str = "https://www.instagram.com";
@@ -142,8 +143,10 @@ fn parse_inbox_inner(body: &Value, known: Option<&Viewer>) -> Result<ParsedInbox
 fn parse_thread(t: &Value, my_fbid: &str) -> Option<Thread> {
     let id = s(t, "id")?.to_owned();
     let is_group = t.get("is_group").and_then(Value::as_bool).unwrap_or(false);
-    let peer =
-        if is_group { None } else { t.get("users").and_then(Value::as_array).and_then(|u| u.first()).map(parse_user) };
+    let users = t.get("users").and_then(Value::as_array);
+    let peer = if is_group { None } else { users.and_then(|u| u.first()).map(parse_user) };
+    // The self-chat lists nobody but the viewer, who is never in `users`.
+    let is_self = !is_group && users.is_some_and(|u| u.is_empty());
     let previews: Vec<&Value> = t
         .pointer("/slide_messages/edges")
         .and_then(Value::as_array)
@@ -169,6 +172,7 @@ fn parse_thread(t: &Value, my_fbid: &str) -> Option<Thread> {
         web_id: non_empty(s(t, "thread_key")),
         is_group,
         peer,
+        is_self,
         last_activity_ts: ms_to_micros(s(t, "last_activity_timestamp_ms")),
         last_item_from_me,
         unread,
@@ -359,6 +363,211 @@ pub fn parse_viewer_username(body: &Value) -> Option<String> {
     non_empty(
         body.pointer("/data/get_slide_thread_nullable/as_ig_direct_thread/viewer/username").and_then(Value::as_str),
     )
+}
+
+/// Lookups by code or username answer `errors[]` with `field_exception` when
+/// Instagram has no such post or account. Checked whether or not `data` came
+/// along, since a field error may sit next to a null root.
+pub fn is_field_exception(body: &Value) -> bool {
+    body.get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errs| errs.iter().filter_map(|e| s(e, "message")).any(|m| m.contains("field_exception")))
+}
+
+/// `PolarisPostRootQuery`: `data.xdt_api__v1__media__shortcode__web_info.items[0]`.
+/// No items means no post.
+pub fn parse_post_query(body: &Value) -> Result<Option<Post>, IgError> {
+    let items = body
+        .pointer("/data/xdt_api__v1__media__shortcode__web_info/items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| IgError::Decode("post: no items".into()))?;
+    let Some(media) = items.first() else {
+        return Ok(None);
+    };
+    parse_post(media).map(Some).ok_or_else(|| IgError::Decode("post: unexpected media shape".into()))
+}
+
+/// The profile grid (`PolarisProfilePostsQuery` and its `_connection` next
+/// pages): `data.xdt_api__v1__feed__user_timeline_graphql_connection`. Order
+/// is kept: Instagram puts pinned posts first. A node that doesn't parse is
+/// skipped rather than failing the page.
+pub fn parse_post_page(body: &Value) -> Result<PostPage, IgError> {
+    let conn = body
+        .pointer("/data/xdt_api__v1__feed__user_timeline_graphql_connection")
+        .filter(|c| !c.is_null())
+        .ok_or_else(|| IgError::Decode("profile posts: no connection".into()))?;
+    let posts = conn
+        .get("edges")
+        .and_then(Value::as_array)
+        .map(|e| e.iter().filter_map(|x| x.get("node")).filter_map(parse_post).collect())
+        .unwrap_or_default();
+    let has_next = flag(conn, "/page_info/has_next_page");
+    let next_cursor =
+        if has_next { non_empty(conn.pointer("/page_info/end_cursor").and_then(Value::as_str)) } else { None };
+    Ok(PostPage { posts, next_cursor })
+}
+
+/// One Media object (post query or grid node). `None` without a pk, a code
+/// or a known `media_type`.
+pub fn parse_post(m: &Value) -> Option<Post> {
+    let kind = match m.get("media_type").and_then(Value::as_u64)? {
+        1 => PostKind::Photo,
+        2 => PostKind::Video,
+        8 => PostKind::Carousel,
+        _ => return None,
+    };
+    let items = if kind == PostKind::Carousel {
+        m.get("carousel_media").and_then(Value::as_array).map(|c| c.iter().map(parse_media_item).collect())
+    } else {
+        Some(vec![parse_media_item(m)])
+    };
+    let author = m.get("user").cloned().unwrap_or(Value::Null);
+    Some(Post {
+        pk: id_string(m.get("pk"))?,
+        code: non_empty(s(m, "code"))?,
+        kind,
+        taken_at: m.get("taken_at").and_then(Value::as_i64).unwrap_or(0),
+        author: User {
+            id: id_string(author.get("pk")).or_else(|| id_string(author.get("id"))).unwrap_or_default(),
+            username: s(&author, "username").unwrap_or_default().to_owned(),
+            full_name: s(&author, "full_name").unwrap_or_default().to_owned(),
+        },
+        caption: non_empty(m.pointer("/caption/text").and_then(Value::as_str)),
+        like_count: m.get("like_count").and_then(Value::as_u64),
+        comment_count: m.get("comment_count").and_then(Value::as_u64),
+        pinned: m.get("timeline_pinned_user_ids").and_then(Value::as_array).is_some_and(|p| !p.is_empty()),
+        items: items.unwrap_or_default(),
+    })
+}
+
+/// A photo/video post's top level, or one carousel child: both carry the
+/// same media fields.
+fn parse_media_item(m: &Value) -> MediaItem {
+    let manifest = s(m, "video_dash_manifest").unwrap_or("");
+    MediaItem {
+        is_video: m.get("media_type").and_then(Value::as_u64) == Some(2),
+        image_url: largest_image(m),
+        video_url: m.pointer("/video_versions/0/url").and_then(Value::as_str).and_then(|u| non_empty(Some(u))),
+        audio_url: mpd_audio_url(manifest),
+        duration_ms: mpd_duration_ms(manifest),
+    }
+}
+
+/// The candidate with the most pixels. Instagram lists the largest first
+/// today, but nothing promises that order.
+fn largest_image(m: &Value) -> Option<String> {
+    let candidates = m.pointer("/image_versions2/candidates").and_then(Value::as_array)?;
+    candidates
+        .iter()
+        .filter_map(|c| {
+            let url = non_empty(s(c, "url"))?;
+            let dim = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Some((dim("width").saturating_mul(dim("height")), url))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, url)| url)
+}
+
+/// The value of `name="…"` inside one XML start tag. The name must start an
+/// attribute, so `contentType` doesn't match `xcontentType`.
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let marker = format!("{name}=\"");
+    let mut from = 0;
+    while let Some(i) = tag[from..].find(&marker) {
+        let at = from + i;
+        let starts_attr = tag[..at].chars().next_back().is_some_and(char::is_whitespace);
+        if starts_attr {
+            let start = at + marker.len();
+            let len = tag[start..].find('"')?;
+            return Some(&tag[start..start + len]);
+        }
+        from = at + marker.len();
+    }
+    None
+}
+
+/// The start tag of the first `<name …>` at or after `from`, and where it ends.
+fn start_tag<'a>(xml: &'a str, name: &str, from: usize) -> Option<(&'a str, usize)> {
+    let open = format!("<{name}");
+    let mut at = from;
+    loop {
+        let i = at + xml[at..].find(&open)?;
+        let after = i + open.len();
+        // `<AdaptationSet` must not match `<AdaptationSetX`.
+        if xml[after..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+            let end = after + xml[after..].find('>')? + 1;
+            return Some((&xml[i..end], end));
+        }
+        at = after;
+    }
+}
+
+/// `<BaseURL>` of the audio `AdaptationSet` in a DASH manifest: an audio-only
+/// mp4, a fraction of the video's size, which is what transcription needs.
+fn mpd_audio_url(mpd: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some((tag, body_start)) = start_tag(mpd, "AdaptationSet", from) {
+        let body_end = mpd[body_start..].find("</AdaptationSet>").map_or(mpd.len(), |i| body_start + i);
+        if xml_attr(tag, "contentType") == Some("audio") {
+            let set = &mpd[body_start..body_end];
+            let (_, url_start) = start_tag(set, "BaseURL", 0)?;
+            let url_end = url_start + set[url_start..].find("</BaseURL>")?;
+            return non_empty(Some(xml_unescape(set[url_start..url_end].trim()).as_str()));
+        }
+        from = body_end;
+    }
+    None
+}
+
+/// `MPD@mediaPresentationDuration`, the only duration a Media object carries.
+fn mpd_duration_ms(mpd: &str) -> Option<u64> {
+    let (tag, _) = start_tag(mpd, "MPD", 0)?;
+    iso8601_duration_ms(xml_attr(tag, "mediaPresentationDuration")?)
+}
+
+/// ISO-8601 durations as DASH writes them (`PT60.672291S`, `PT1M2.5S`,
+/// `PT1H`, optionally with days). Sub-millisecond digits are dropped. Years
+/// and months have no fixed length, so they're refused.
+fn iso8601_duration_ms(d: &str) -> Option<u64> {
+    let rest = d.strip_prefix('P')?;
+    let mut in_time = false;
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    let mut parts = 0;
+    for c in rest.chars() {
+        match c {
+            'T' if !in_time && num.is_empty() => in_time = true,
+            '0'..='9' | '.' => num.push(c),
+            unit => {
+                let secs: u64 = match (unit, in_time) {
+                    ('D', false) => 86_400,
+                    ('H', true) => 3_600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
+                    _ => return None,
+                };
+                total = total.checked_add(decimal_ms(&num)?.checked_mul(secs)?)?;
+                num.clear();
+                parts += 1;
+            }
+        }
+    }
+    (num.is_empty() && parts > 0).then_some(total)
+}
+
+/// `"60.672291"` → 60672: a decimal number of units, in thousandths.
+fn decimal_ms(n: &str) -> Option<u64> {
+    let (whole, frac) = n.split_once('.').unwrap_or((n, ""));
+    if whole.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let milli: String = frac.chars().chain("000".chars()).take(3).collect();
+    whole.parse::<u64>().ok()?.checked_mul(1_000)?.checked_add(milli.parse::<u64>().ok()?)
+}
+
+/// The five predefined XML entities. `&amp;` goes last so `&amp;lt;` stays `&lt;`.
+fn xml_unescape(v: &str) -> String {
+    v.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 #[cfg(test)]

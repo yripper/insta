@@ -8,10 +8,13 @@ use async_trait::async_trait;
 
 use super::api::{IgResult, InstagramApi};
 use super::types::{
-    IgError, InboxPage, Me, Message, MessageKind, Profile, SentMessage, Thread, ThreadPage, User, UserHit,
+    IgError, InboxPage, Me, MediaItem, Message, MessageKind, Post, PostKind, PostPage, Profile, SentMessage, Thread,
+    ThreadPage, User, UserHit,
 };
 
 pub const ME_ID: &str = "U000";
+/// Posts per profile-grid page, as on Instagram.
+pub const GRID_PAGE: usize = 12;
 
 #[derive(Default)]
 pub struct FakeData {
@@ -24,6 +27,11 @@ pub struct FakeData {
     pub people: Vec<UserHit>,
     /// Profiles by username.
     pub profiles: HashMap<String, Profile>,
+    /// Posts by code, for `post`.
+    pub posts: HashMap<String, Post>,
+    /// Profile grids by username, in app order, served `GRID_PAGE` at a time.
+    /// A username with no entry is an unknown account.
+    pub grids: HashMap<String, Vec<Post>>,
     /// When set, every call fails with this error.
     pub fail_with: Option<IgError>,
     /// Each entry fails the next call whose recorded string starts with the prefix, once.
@@ -50,6 +58,7 @@ pub fn dm(id: &str, peer: User, last_ts: i64, last_from_me: bool) -> Thread {
         web_id: None,
         is_group: false,
         peer: Some(peer),
+        is_self: false,
         last_activity_ts: last_ts,
         last_item_from_me: last_from_me,
         unread: !last_from_me,
@@ -63,11 +72,17 @@ pub fn group(id: &str, last_ts: i64) -> Thread {
         web_id: None,
         is_group: true,
         peer: None,
+        is_self: false,
         last_activity_ts: last_ts,
         last_item_from_me: false,
         unread: true,
         muted_in_app: false,
     }
+}
+
+/// The user's chat with themselves: not a group, no peer.
+pub fn self_chat(id: &str, last_ts: i64, last_from_me: bool) -> Thread {
+    Thread { peer: None, is_self: true, ..dm(id, user(ME_ID, "", ""), last_ts, last_from_me) }
 }
 
 pub fn hit(id: &str, username: &str, full_name: &str) -> UserHit {
@@ -97,6 +112,48 @@ pub fn profile(id: &str, username: &str, followers: u64) -> Profile {
         is_verified: false,
         following: false,
         followed_by: false,
+    }
+}
+
+pub fn photo_item(image_url: &str) -> MediaItem {
+    MediaItem {
+        is_video: false,
+        image_url: Some(image_url.into()),
+        video_url: None,
+        audio_url: None,
+        duration_ms: None,
+    }
+}
+
+/// A video with its cover image. The video URL is fake and never served.
+pub fn video_item(cover_url: &str, duration_ms: u64) -> MediaItem {
+    MediaItem {
+        is_video: true,
+        image_url: Some(cover_url.into()),
+        video_url: Some(format!("{cover_url}.mp4")),
+        audio_url: None,
+        duration_ms: Some(duration_ms),
+    }
+}
+
+/// A post whose kind follows its items: several is a carousel, one video a video.
+pub fn post(code: &str, author: User, taken_at: i64, caption: Option<&str>, items: Vec<MediaItem>) -> Post {
+    let kind = match items.as_slice() {
+        [one] if one.is_video => PostKind::Video,
+        [_] | [] => PostKind::Photo,
+        _ => PostKind::Carousel,
+    };
+    Post {
+        pk: format!("{code}0"),
+        code: code.into(),
+        kind,
+        taken_at,
+        author,
+        caption: caption.map(str::to_string),
+        like_count: Some(3),
+        comment_count: Some(1),
+        pinned: false,
+        items,
     }
 }
 
@@ -217,6 +274,21 @@ impl InstagramApi for FakeInstagram {
 
     async fn mark_seen(&self, thread_id: &str, item_id: &str) -> IgResult<()> {
         self.record(format!("mark_seen {thread_id} {item_id}"))
+    }
+
+    async fn post(&self, code: &str) -> IgResult<Option<Post>> {
+        self.record(format!("post {code}"))?;
+        Ok(self.data.lock().unwrap().posts.get(code).cloned())
+    }
+
+    async fn user_posts(&self, username: &str, cursor: Option<&str>) -> IgResult<Option<PostPage>> {
+        self.record(format!("user_posts {username} {}", cursor.unwrap_or("-")))?;
+        let d = self.data.lock().unwrap();
+        let Some(all) = d.grids.get(username) else {
+            return Ok(None);
+        };
+        let (posts, next_cursor) = page(all, cursor, GRID_PAGE);
+        Ok(Some(PostPage { posts, next_cursor }))
     }
 
     async fn fetch_media(&self, url: &str, max_bytes: usize) -> IgResult<Vec<u8>> {
