@@ -659,12 +659,12 @@ impl InstagramApi for HttpInstagram {
             });
         }
         if resp.content_length().is_some_and(|n| n as usize > max_bytes) {
-            return Err(IgError::Http(format!("media is larger than {max_bytes} bytes")));
+            return Err(IgError::TooLarge { max_bytes });
         }
         let mut out = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(http_err)? {
             if out.len() + chunk.len() > max_bytes {
-                return Err(IgError::Http(format!("media is larger than {max_bytes} bytes")));
+                return Err(IgError::TooLarge { max_bytes });
             }
             out.extend_from_slice(&chunk);
         }

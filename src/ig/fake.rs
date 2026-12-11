@@ -296,7 +296,7 @@ impl InstagramApi for FakeInstagram {
         let d = self.data.lock().unwrap();
         let bytes = d.media.get(url).cloned().ok_or(IgError::NotFound)?;
         if bytes.len() > max_bytes {
-            return Err(IgError::Http(format!("media is larger than {max_bytes} bytes")));
+            return Err(IgError::TooLarge { max_bytes });
         }
         Ok(bytes)
     }
