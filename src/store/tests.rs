@@ -198,3 +198,122 @@ fn the_self_chat_is_kept_out_of_category_samples_and_counts() {
     s.record_own_activity("TH002", &[("I002".into(), NOW * 1_000_000)], NOW).unwrap();
     assert_eq!(s.own_count_in_category("general", NOW - DAY).unwrap(), 1);
 }
+
+// --- Post transcripts ---
+
+fn item(index: u32, transcript: &str) -> StoredTranscriptItem {
+    StoredTranscriptItem { index, duration_ms: Some(61_000), transcript: transcript.into() }
+}
+
+fn stored(code: &str, at: i64, caption: Option<&str>, items: Vec<StoredTranscriptItem>) -> StoredPost {
+    StoredPost {
+        code: code.into(),
+        author_username: "ana".into(),
+        author_name: "Ana Example".into(),
+        taken_at: NOW - DAY,
+        caption: caption.map(str::to_string),
+        has_audio: !items.is_empty(),
+        transcribed_at: at,
+        items,
+    }
+}
+
+fn codes(posts: &[StoredPost]) -> Vec<&str> {
+    posts.iter().map(|p| p.code.as_str()).collect()
+}
+
+#[test]
+fn a_version_three_database_gains_the_transcript_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_cache (thread_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL, username TEXT NOT NULL,
+             full_name TEXT NOT NULL, fetched_at INTEGER NOT NULL, web_id TEXT, is_self INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO thread_cache VALUES ('TH001', 'U001', 'ana', '', 5, NULL, 0);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.cached_threads().unwrap()[0].thread_id, "TH001", "existing rows survive");
+    assert_eq!(s.transcribed_post("P001").unwrap(), None);
+    s.save_transcribed_post(&stored("P001", NOW, None, vec![item(1, "hello world")])).unwrap();
+    drop(s);
+    let again = Store::open(&path).unwrap();
+    assert_eq!(again.transcribed_post("P001").unwrap().unwrap().items[0].transcript, "hello world", "persists");
+}
+
+#[test]
+fn transcribed_posts_round_trip_and_replace() {
+    let s = Store::open_in_memory().unwrap();
+    let mut p = stored("P001", NOW, Some("fake caption"), vec![item(2, "second"), item(1, "first")]);
+    p.items[0].duration_ms = None;
+    s.save_transcribed_post(&p).unwrap();
+    let got = s.transcribed_post("P001").unwrap().unwrap();
+    assert_eq!(got.items.iter().map(|i| i.index).collect::<Vec<_>>(), [1, 2], "items in post order");
+    assert_eq!(got.items[1].duration_ms, None);
+    assert_eq!(got.items[0].duration_ms, Some(61_000));
+    assert_eq!((got.caption.as_deref(), got.has_audio, got.transcribed_at), (Some("fake caption"), true, NOW));
+
+    let photo = stored("P001", NOW + 1, None, vec![]);
+    s.save_transcribed_post(&photo).unwrap();
+    assert_eq!(s.transcribed_post("P001").unwrap().unwrap(), photo, "a new copy replaces items too");
+    assert_eq!(s.transcribed_post("p001").unwrap(), None, "codes are case-sensitive");
+}
+
+#[test]
+fn a_post_is_saved_with_all_its_items_or_not_at_all() {
+    let s = Store::open_in_memory().unwrap();
+    let broken = stored("P001", NOW, None, vec![item(1, "hello world"), item(1, "duplicate index")]);
+    assert!(s.save_transcribed_post(&broken).is_err());
+    assert_eq!(s.transcribed_post("P001").unwrap(), None);
+    assert!(s.search_transcribed_posts(Some("hello"), 10).unwrap().is_empty(), "no orphan items either");
+
+    s.save_transcribed_post(&stored("P002", NOW, None, vec![item(1, "kept")])).unwrap();
+    assert!(s.save_transcribed_post(&stored("P002", NOW, None, vec![item(1, "a"), item(1, "b")])).is_err());
+    assert_eq!(s.transcribed_post("P002").unwrap().unwrap().items[0].transcript, "kept", "the old copy stays");
+}
+
+#[test]
+fn transcript_search_matches_transcript_caption_and_username_case_insensitively() {
+    let s = Store::open_in_memory().unwrap();
+    s.save_transcribed_post(&stored("P001", NOW - 3, None, vec![item(1, "fake"), item(2, "Hello World")])).unwrap();
+    s.save_transcribed_post(&stored("P002", NOW - 2, Some("a HELLO caption"), vec![])).unwrap();
+    let mut by_user = stored("P003", NOW - 1, None, vec![item(1, "nothing")]);
+    by_user.author_username = "hello_fan".into();
+    s.save_transcribed_post(&by_user).unwrap();
+    s.save_transcribed_post(&stored("P004", NOW, Some("other"), vec![item(1, "other")])).unwrap();
+
+    assert_eq!(codes(&s.search_transcribed_posts(Some("hello"), 10).unwrap()), ["P003", "P002", "P001"]);
+    assert_eq!(codes(&s.search_transcribed_posts(Some("WORLD"), 10).unwrap()), ["P001"]);
+    assert!(s.search_transcribed_posts(Some("absent"), 10).unwrap().is_empty());
+    let all = s.search_transcribed_posts(None, 10).unwrap();
+    assert_eq!(codes(&all), ["P004", "P003", "P002", "P001"], "newest transcribed first");
+    assert_eq!(all[3].items.len(), 2, "items come along");
+}
+
+#[test]
+fn transcript_search_takes_like_wildcards_literally() {
+    let s = Store::open_in_memory().unwrap();
+    s.save_transcribed_post(&stored("P001", NOW, None, vec![item(1, "100% sure")])).unwrap();
+    s.save_transcribed_post(&stored("P002", NOW - 1, None, vec![item(1, "snake_case")])).unwrap();
+    s.save_transcribed_post(&stored("P003", NOW - 2, None, vec![item(1, "back\\slash")])).unwrap();
+    s.save_transcribed_post(&stored("P004", NOW - 3, None, vec![item(1, "100 percent, snakeXcase")])).unwrap();
+    assert_eq!(codes(&s.search_transcribed_posts(Some("100%"), 10).unwrap()), ["P001"]);
+    assert_eq!(codes(&s.search_transcribed_posts(Some("%"), 10).unwrap()), ["P001"]);
+    assert_eq!(codes(&s.search_transcribed_posts(Some("e_c"), 10).unwrap()), ["P002"]);
+    assert_eq!(codes(&s.search_transcribed_posts(Some("k\\s"), 10).unwrap()), ["P003"]);
+    assert_eq!(codes(&s.search_transcribed_posts(Some("'; DROP TABLE x; --"), 10).unwrap()), Vec::<&str>::new());
+}
+
+#[test]
+fn transcript_listing_honors_the_limit_and_breaks_ties_by_save_order() {
+    let s = Store::open_in_memory().unwrap();
+    for code in ["P001", "P002", "P003"] {
+        s.save_transcribed_post(&stored(code, NOW, None, vec![])).unwrap();
+    }
+    assert_eq!(codes(&s.search_transcribed_posts(None, 2).unwrap()), ["P003", "P002"]);
+    assert!(s.search_transcribed_posts(None, 0).unwrap().is_empty());
+}

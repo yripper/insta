@@ -207,6 +207,10 @@ pub enum IgError {
     RateLimited { retry_after_secs: Option<u64> },
     #[error("Instagram says that item or thread doesn't exist")]
     NotFound,
+    /// A download past the caller's size cap: callers turn it into their own
+    /// limit message (e.g. Whisper's 25 MB).
+    #[error("media is larger than {max_bytes} bytes")]
+    TooLarge { max_bytes: usize },
     #[error("HTTP error talking to Instagram: {0}")]
     Http(String),
     #[error("unexpected Instagram response: {0}")]

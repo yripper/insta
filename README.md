@@ -21,13 +21,15 @@ Sibling of paperplane (Telegram), wasap (WhatsApp) and slackline (Slack).
 - Labels: `done`, `waiting` (both cleared by their next message) and `snoozed` (until a time). Watch levels: `normal` / `muted`.
 - Voice: Claude learns how you write per category of chat (friends, work...) and per chat, from your own messages fetched live, and saves a short style description. It refreshes it when it goes stale.
 - `transcribe_voice`: turns a voice note into text with OpenAI Whisper (your key, your cost). Only when you ask.
+- `transcribe_posts`: transcribes the audio of every video in up to 20 posts or reels (links or codes) with OpenAI Whisper, only when you ask, and reports the minutes billed. Transcripts and captions are saved by post code, so the same post is never paid for twice, and photo-only posts cost nothing. Audio and video are never written to disk.
+- `list_transcripts`: lists and searches your saved transcripts (by text in the transcript, caption or author), newest first. Free: no Instagram or OpenAI call.
 
 Reading through insta never marks anything seen. Instagram shows "Seen" to the other person, so only `mark_read` and sending do that.
 
 ## What's stored
 
 - `~/.insta/` (override with `INSTA_HOME`), mode 0700:
-  - `insta.db` (mode 0600): watch levels, categories, labels, a cache of who each chat is with, voice profiles and notes (style descriptions Claude wrote), and the ids and times of your own messages. **No message text.**
+  - `insta.db` (mode 0600): watch levels, categories, labels, a cache of who each chat is with, voice profiles and notes (style descriptions Claude wrote), the ids and times of your own messages, and the transcripts and captions of posts and reels you asked to transcribe (kept until deleted). **No message text.**
   - `media/<post code>/` (0700, files 0600): post images `get_post` downloaded on request. Deleted after 30 days, when the daemon starts. Video is never saved.
   - `config.json` (optional): `{"port": 7780}`.
   - `style.md` (optional): your writing style, appended to the instructions Claude gets. Re-read on every new session, no restart needed.
@@ -51,7 +53,7 @@ sudo apt install build-essential libsecret-tools
 ```sh
 cargo build --release
 ./target/release/insta login            # paste the three cookies (hidden input)
-./target/release/insta set-openai-key   # optional, for transcribe_voice
+./target/release/insta set-openai-key   # optional, for transcribe_voice and transcribe_posts
 pm2 start ecosystem.config.cjs
 claude mcp add --scope user --transport http insta http://127.0.0.1:7780/mcp \
   --header "Authorization: Bearer $(./target/release/insta token)"

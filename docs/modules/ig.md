@@ -51,7 +51,7 @@ async fn fetch_media(&self, url: &str, max_bytes: usize) -> IgResult<Vec<u8>>;
 - `whoami` (`src/ig/http.rs:518`): inbox (validates the session) + one `IGDThreadDetailQuery` on the newest thread's `thread_key`, the only response carrying the viewer's username. Empty inbox → username falls back to the user id.
 - `send_text` (`src/ig/http.rs:602`): `IGDirectTextSendMutation`; `offline_threading_id` = `(now_ms << 22) | random22` (`:501`).
 - `mark_seen` (`src/ig/http.rs:615`): `useIGDMarkThreadAsReadMutation` with the `mid.$…` id of the newest message to mark.
-- `fetch_media` (`src/ig/http.rs:644`): https only, hosts ending in `.fbsbx.com`, `.cdninstagram.com`, `.fbcdn.net`; **no cookies** (signed URLs don't need them); size cap enforced on `Content-Length` and while streaming.
+- `fetch_media` (`src/ig/http.rs:644`): https only, hosts ending in `.fbsbx.com`, `.cdninstagram.com`, `.fbcdn.net`; **no cookies** (signed URLs don't need them); size cap enforced on `Content-Length` and while streaming; past it → `IgError::TooLarge { max_bytes }` (callers map it to their own limit, e.g. Whisper's 25 MB).
 - `pace` (`src/ig/http.rs:133`): every request (CDN included) waits a random 1.5–3 s after the previous one.
 - `wire::parse_message` (`src/ig/wire.rs:205`): content `__typename` → `MessageKind`. Reel/post/story shares are "XMA" cards (`apply_xma`, `:252`): `/reel/` → Reel, `/p/` → Post, `MONTAGE_*` → Story (story replies keep `text_body`), other target → Link, none → `Other("unavailable_share")`. Reaction logs → Like; other admin lines → `Other("system")`; voice → Voice with `media_url` + `duration_ms`.
 - Unread (`wire::parse_thread`, `src/ig/wire.rs:143`): `marked_as_unread`, or the newest incoming preview is newer than my `slide_read_receipts` watermark.

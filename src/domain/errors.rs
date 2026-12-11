@@ -34,6 +34,7 @@ impl Error {
             Error::Ig(IgError::Challenge) => "challenge",
             Error::Ig(IgError::RateLimited { .. }) => "rate_limited",
             Error::Ig(IgError::NotFound) => "ig_not_found",
+            Error::Ig(IgError::TooLarge { .. }) => "too_large",
             Error::Ig(IgError::Http(_)) => "http",
             Error::Ig(IgError::Decode(_)) => "decode",
             Error::Whisper(_) => "whisper",

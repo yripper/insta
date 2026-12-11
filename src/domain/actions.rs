@@ -2,6 +2,7 @@
 //! chat accepts an id, @username or part of a name (or `me` for the user's
 //! chat with themselves) and refuses to guess between several.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,14 +16,20 @@ use super::pending::{Candidate, is_muted, label_active, select_pending};
 use super::post_ref::{PostCode, parse_post_ref};
 use super::render::{RenderedMessage, duration, render_message, rfc3339};
 use super::send_queue::{Enqueued, QueueStatus, SendQueue};
+use super::transcripts::{
+    PostOutcome, TRANSCRIBE_BATCH, TRANSCRIPTS_MAX, TranscribeReport, TranscriptList, billed_minutes, post_transcript,
+    transcript_summary,
+};
 use super::voice::{
     CATEGORY_SAMPLE, CHAT_SAMPLE, OwnMessage, VoiceContext, observe_own, own_messages, own_messages_in_category,
     stale_profiles, valid_category, voice_context,
 };
 use crate::ig::InstagramApi;
-use crate::ig::types::{Me, MediaItem, Message, MessageKind, Micros, Post, PostKind, Profile, Thread, User, UserHit};
-use crate::store::{CachedThread, Label, LabelKind, Store, WatchLevel};
-use crate::whisper::{MAX_AUDIO_BYTES, Transcriber, audio_file_name};
+use crate::ig::types::{
+    IgError, Me, MediaItem, Message, MessageKind, Micros, Post, PostKind, Profile, Thread, User, UserHit,
+};
+use crate::store::{CachedThread, Label, LabelKind, Store, StoredPost, StoredTranscriptItem, WatchLevel};
+use crate::whisper::{MAX_AUDIO_BYTES, Transcriber, WhisperError, audio_file_name};
 
 /// Pending chats whose messages get fetched; each is a paced Instagram call.
 const PENDING_DETAIL: usize = 5;
@@ -266,7 +273,7 @@ fn preview(text: &str, max: usize) -> String {
 }
 
 /// Post time (unix seconds) in the RFC 3339 form other tools use.
-fn post_date(taken_at: i64) -> String {
+pub(super) fn post_date(taken_at: i64) -> String {
     rfc3339(taken_at.saturating_mul(1_000_000))
 }
 
@@ -313,7 +320,7 @@ fn post_summary(p: &Post, position: usize) -> PostSummary {
     }
 }
 
-fn post_link(code: &str) -> String {
+pub(super) fn post_link(code: &str) -> String {
     PostCode::new(code).map_or_else(|_| format!("https://www.instagram.com/p/{code}/"), |c| c.link())
 }
 
@@ -787,6 +794,106 @@ impl Actions {
         Ok(Some(self.media.save_image(code, index, &bytes)?))
     }
 
+    /// Transcribes every video of 1 to `TRANSCRIBE_BATCH` posts, in input
+    /// order. Saved posts come from the store at no cost; new ones are saved
+    /// only once all their videos are transcribed. Audio stays in memory.
+    /// One post failing doesn't stop the rest; a dead session or a missing
+    /// or rejected OpenAI key stops the batch.
+    pub async fn transcribe_posts(&self, posts: &[String]) -> Result<TranscribeReport> {
+        if posts.is_empty() || posts.len() > TRANSCRIBE_BATCH {
+            return Err(Error::Invalid(format!("pass 1 to {TRANSCRIBE_BATCH} posts (got {})", posts.len())));
+        }
+        let mut batch = Batch::default();
+        let mut results = Vec::with_capacity(posts.len());
+        for post in posts {
+            results.push(self.post_outcome(post, &mut batch).await?);
+        }
+        let count = |pick: fn(&PostOutcome) -> bool| results.iter().filter(|r| pick(r)).count();
+        Ok(TranscribeReport {
+            transcribed: count(|r| matches!(r, PostOutcome::Done(t) if !t.from_store)),
+            from_store: count(|r| matches!(r, PostOutcome::Done(t) if t.from_store)),
+            failed: count(|r| matches!(r, PostOutcome::Failed { .. })),
+            billed_minutes: billed_minutes(batch.billed_ms),
+            results,
+        })
+    }
+
+    async fn post_outcome(&self, post: &str, batch: &mut Batch) -> Result<PostOutcome> {
+        let failed = |error: String| Ok(PostOutcome::Failed { post: post.to_string(), error });
+        let code = match parse_post_ref(post) {
+            Ok(code) => code,
+            Err(e) => return failed(e.to_string()),
+        };
+        // A repeat of a post that already failed in this batch would fail (and maybe cost) again.
+        if let Some(error) = batch.failed.get(code.as_str()) {
+            return failed(error.clone());
+        }
+        match self.transcribed_post(&code, batch).await {
+            Ok((stored, from_store)) => Ok(PostOutcome::Done(post_transcript(post, stored, from_store))),
+            Err(e) if aborts_batch(&e) => Err(e),
+            Err(e) => {
+                batch.failed.insert(code.as_str().to_string(), e.to_string());
+                failed(e.to_string())
+            }
+        }
+    }
+
+    /// The saved copy (`true`), or the post fetched, transcribed and saved now.
+    async fn transcribed_post(&self, code: &PostCode, batch: &mut Batch) -> Result<(StoredPost, bool)> {
+        if let Some(saved) = self.store.transcribed_post(code.as_str())? {
+            return Ok((saved, true));
+        }
+        let p = self
+            .api
+            .post(code.as_str())
+            .await?
+            .ok_or_else(|| Error::Invalid("not found (deleted, or private account you don't follow)".into()))?;
+        let mut items = Vec::new();
+        for (i, item) in p.items.iter().enumerate().filter(|(_, item)| item.is_video) {
+            let index = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            items.push(self.transcribe_item(index, item, batch).await?);
+        }
+        let stored = StoredPost {
+            code: code.as_str().to_string(),
+            author_username: p.author.username,
+            author_name: p.author.full_name,
+            taken_at: p.taken_at,
+            caption: p.caption,
+            has_audio: !items.is_empty(),
+            transcribed_at: self.now(),
+            items,
+        };
+        self.store.save_transcribed_post(&stored)?;
+        Ok((stored, false))
+    }
+
+    /// The audio-only track when the post has one: about a tenth of the video's size.
+    async fn transcribe_item(&self, index: u32, item: &MediaItem, batch: &mut Batch) -> Result<StoredTranscriptItem> {
+        let url = item
+            .audio_url
+            .as_ref()
+            .or(item.video_url.as_ref())
+            .ok_or_else(|| Error::Invalid(format!("video {index} has no downloadable audio")))?;
+        if !batch.ready {
+            // Only before the first download: a batch of saved or photo-only posts needs no key.
+            self.whisper.check_ready().await?;
+            batch.ready = true;
+        }
+        let audio = self.api.fetch_media(url, MAX_AUDIO_BYTES).await.map_err(|e| over_whisper_cap(e, index))?;
+        let name = audio_file_name(&audio);
+        let transcript = self.whisper.transcribe(audio, name).await?;
+        batch.billed_ms += item.duration_ms.unwrap_or(0);
+        Ok(StoredTranscriptItem { index, duration_ms: item.duration_ms, transcript })
+    }
+
+    /// Saved post transcripts, newest first, optionally only those whose
+    /// transcript, caption or author username contains `query`. No network.
+    pub fn list_transcripts(&self, query: Option<&str>, limit: usize) -> Result<TranscriptList> {
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let posts = self.store.search_transcribed_posts(query, limit.clamp(1, TRANSCRIPTS_MAX))?;
+        Ok(TranscriptList { transcripts: posts.iter().map(|p| transcript_summary(p, query)).collect() })
+    }
+
     async fn find_item(&self, thread_id: &str, item_id: &str) -> Result<Message> {
         let mut cursor: Option<String> = None;
         for _ in 0..VOICE_SEARCH_PAGES {
@@ -810,6 +917,31 @@ fn soft<T>(r: Result<T>) -> Result<std::result::Result<T, String>> {
         Err(e) if e.is_fatal() => Err(e),
         Err(e) => Ok(Err(e.to_string())),
         Ok(v) => Ok(Ok(v)),
+    }
+}
+
+/// State shared by the posts of one `transcribe_posts` call.
+#[derive(Default)]
+struct Batch {
+    /// `check_ready` already passed.
+    ready: bool,
+    /// Duration of the audio OpenAI transcribed, unknown durations as 0.
+    billed_ms: u64,
+    /// Post code → error, for posts that failed earlier in the batch.
+    failed: HashMap<String, String>,
+}
+
+/// Like `soft`'s fatal errors, plus a missing or rejected OpenAI key: every
+/// later post would fail the same way.
+fn aborts_batch(e: &Error) -> bool {
+    e.is_fatal() || matches!(e, Error::Whisper(WhisperError::MissingKey | WhisperError::BadKey))
+}
+
+/// Turns the download cap into the limit the user actually hits: Whisper's.
+fn over_whisper_cap(e: IgError, index: u32) -> Error {
+    match e {
+        IgError::TooLarge { .. } => Error::Invalid(format!("video {index}: its audio is over Whisper's 25 MB limit")),
+        e => Error::Ig(e),
     }
 }
 

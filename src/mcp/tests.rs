@@ -1,6 +1,9 @@
 use super::http::guard_router;
 use super::instructions::{BASE_INSTRUCTIONS, build_instructions, current_instructions, read_style_guide};
-use super::server::{GetPostArgs, InstaServer, ListPostsArgs, PendingArgs, SendArgs, parse_time};
+use super::server::{
+    GetPostArgs, InstaServer, ListPostsArgs, ListTranscriptsArgs, PendingArgs, SendArgs, TranscribePostsArgs,
+    parse_time,
+};
 use super::state::{AppState, Connector, Deps};
 use crate::domain::clock::fake::{FakeTimer, SeqGaps};
 use crate::domain::send_queue::SendQueue;
@@ -197,7 +200,7 @@ fn parse_time_accepts_rfc3339_only() {
 }
 
 #[test]
-fn tools_list_has_all_21_tools() {
+fn tools_list_has_all_23_tools() {
     let mut names: Vec<String> =
         InstaServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
     names.sort();
@@ -213,6 +216,7 @@ fn tools_list_has_all_21_tools() {
             "list_chats",
             "list_posts",
             "list_stale_profiles",
+            "list_transcripts",
             "mark_read",
             "read_history",
             "save_chat_notes",
@@ -224,6 +228,7 @@ fn tools_list_has_all_21_tools() {
             "set_label",
             "set_watch_level",
             "status",
+            "transcribe_posts",
             "transcribe_voice",
         ]
     );
@@ -252,4 +257,27 @@ async fn post_tools_report_needs_login_before_login() {
     assert_eq!(post.is_error, Some(true));
     assert!(text_of(&post).contains("insta login"), "{}", text_of(&post));
     assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn transcript_tools_report_needs_login_before_login_like_other_store_tools() {
+    let r = rig();
+    let t = r.server.call_transcribe_posts(TranscribePostsArgs { posts: vec!["P001".into()] }).await;
+    assert_eq!(t.is_error, Some(true));
+    assert!(text_of(&t).contains("insta login"), "{}", text_of(&t));
+    let l = r.server.call_list_transcripts(ListTranscriptsArgs::default()).await;
+    assert_eq!(l.is_error, Some(true));
+    assert!(text_of(&l).contains("insta login"), "{}", text_of(&l));
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn transcript_tools_work_once_logged_in() {
+    let r = rig();
+    log_in(&r.secrets).await;
+    let refused = r.server.call_transcribe_posts(TranscribePostsArgs { posts: vec![] }).await;
+    assert_eq!(refused.is_error, Some(true));
+    let l = r.server.call_list_transcripts(ListTranscriptsArgs { query: Some("hello".into()), limit: Some(500) }).await;
+    assert_ne!(l.is_error, Some(true), "{}", text_of(&l));
+    assert!(text_of(&l).contains("transcripts"));
 }
