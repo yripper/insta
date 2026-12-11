@@ -1,6 +1,6 @@
 use super::http::guard_router;
 use super::instructions::{BASE_INSTRUCTIONS, build_instructions, current_instructions, read_style_guide};
-use super::server::{InstaServer, PendingArgs, SendArgs, parse_time};
+use super::server::{GetPostArgs, InstaServer, ListPostsArgs, PendingArgs, SendArgs, parse_time};
 use super::state::{AppState, Connector, Deps};
 use crate::domain::clock::fake::{FakeTimer, SeqGaps};
 use crate::domain::send_queue::SendQueue;
@@ -39,6 +39,7 @@ struct Rig {
     secrets: Arc<MemSecrets>,
     store: Arc<Store>,
     server: InstaServer,
+    _home: tempfile::TempDir,
 }
 
 fn rig() -> Rig {
@@ -47,6 +48,7 @@ fn rig() -> Rig {
     let api = Arc::new(FakeInstagram::new(d));
     let secrets = Arc::new(MemSecrets::default());
     let store = Arc::new(Store::open_in_memory().unwrap());
+    let home = tempfile::tempdir().unwrap();
     let timer = Arc::new(FakeTimer::at(1_800_000_000_000));
     let queue = Arc::new(SendQueue::new(store.clone(), timer.clone(), Arc::new(SeqGaps::new(&[20_000]))));
     let state = Arc::new(AppState::new(Deps {
@@ -56,8 +58,9 @@ fn rig() -> Rig {
         queue,
         whisper: Arc::new(FakeWhisper::new(Ok(String::new()))),
         timer,
+        media: home.path().join("media"),
     }));
-    Rig { api, secrets, store, server: InstaServer::new(state, None) }
+    Rig { api, secrets, store, server: InstaServer::new(state, None), _home: home }
 }
 
 async fn log_in(s: &MemSecrets) {
@@ -194,7 +197,7 @@ fn parse_time_accepts_rfc3339_only() {
 }
 
 #[test]
-fn tools_list_has_all_19_tools() {
+fn tools_list_has_all_21_tools() {
     let mut names: Vec<String> =
         InstaServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
     names.sort();
@@ -204,9 +207,11 @@ fn tools_list_has_all_19_tools() {
             "clear_label",
             "get_my_messages",
             "get_pending",
+            "get_post",
             "get_profile",
             "get_voice",
             "list_chats",
+            "list_posts",
             "list_stale_profiles",
             "mark_read",
             "read_history",
@@ -235,4 +240,16 @@ async fn get_pending_takes_a_category() {
     assert!(!text_of(&none).contains("TH001"));
     let bad = r.server.call_pending(PendingArgs { category: Some("Bad Slug".into()) }).await;
     assert_eq!(bad.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn post_tools_report_needs_login_before_login() {
+    let r = rig();
+    let list = r.server.call_list_posts(ListPostsArgs { user: "@ana".into(), limit: None, cursor: None }).await;
+    assert_eq!(list.is_error, Some(true));
+    assert!(text_of(&list).contains("insta login"), "{}", text_of(&list));
+    let post = r.server.call_get_post(GetPostArgs { post: "P001".into(), download: Some(true) }).await;
+    assert_eq!(post.is_error, Some(true));
+    assert!(text_of(&post).contains("insta login"), "{}", text_of(&post));
+    assert!(r.api.calls().is_empty());
 }

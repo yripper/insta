@@ -17,6 +17,8 @@ pub struct Paths {
     pub db: PathBuf,
     pub config: PathBuf,
     pub style: PathBuf,
+    /// Downloaded post images. Created on first save (0700), not here.
+    pub media: PathBuf,
 }
 
 impl Paths {
@@ -31,7 +33,13 @@ impl Paths {
         std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
         // Holds the DB with names, triage state and voice profiles: owner-only.
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
-        Ok(Paths { db: home.join("insta.db"), config: home.join("config.json"), style: home.join("style.md"), home })
+        Ok(Paths {
+            db: home.join("insta.db"),
+            config: home.join("config.json"),
+            style: home.join("style.md"),
+            media: home.join("media"),
+            home,
+        })
     }
 }
 
@@ -72,6 +80,8 @@ mod tests {
         assert_eq!(p.db, home.join("insta.db"));
         assert_eq!(p.style, home.join("style.md"));
         assert_eq!(p.config, home.join("config.json"));
+        assert_eq!(p.media, home.join("media"));
+        assert!(!p.media.exists(), "the media folder is created on first save");
         let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
 

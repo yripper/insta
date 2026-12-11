@@ -127,6 +127,7 @@ async fn category_sample_reads_at_most_three_other_threads() {
             username: format!("u{i}"),
             full_name: String::new(),
             web_id: None,
+            is_self: false,
             fetched_at: 100 - i as i64,
         })
         .collect();

@@ -25,11 +25,13 @@ const COUNT_IN_THREAD: &str = "SELECT COUNT(*) FROM own_activity o
      AND NOT EXISTS (SELECT 1 FROM sent_items x WHERE x.item_id = o.item_id)";
 
 /// Counts by the thread's *current* category, so recategorizing a chat moves
-/// its activity with it.
+/// its activity with it. What the user sends themselves isn't how they write
+/// to people, so the self-chat never counts.
 const COUNT_IN_CATEGORY: &str = "SELECT COUNT(*) FROM own_activity o
      LEFT JOIN thread_state s ON s.thread_id = o.thread_id
      WHERE COALESCE(s.category, 'general') = ?1 AND o.ts > ?2
-     AND NOT EXISTS (SELECT 1 FROM sent_items x WHERE x.item_id = o.item_id)";
+     AND NOT EXISTS (SELECT 1 FROM sent_items x WHERE x.item_id = o.item_id)
+     AND NOT EXISTS (SELECT 1 FROM thread_cache c WHERE c.thread_id = o.thread_id AND c.is_self = 1)";
 
 impl Store {
     pub fn profile(&self, category: &str) -> Result<Option<VoiceEntry>> {

@@ -7,6 +7,7 @@ use rand::RngCore;
 
 use crate::config::{Config, Paths};
 use crate::domain::clock::{SystemTimer, ThreadRng, Timer};
+use crate::domain::media::{MEDIA_RETENTION_DAYS, MediaStore};
 use crate::domain::send_queue::SendQueue;
 use crate::mcp::http::serve;
 use crate::mcp::server::InstaServer;
@@ -29,6 +30,17 @@ pub async fn ensure_bearer_token(secrets: &dyn SecretStore) -> Result<String> {
     Ok(token)
 }
 
+/// Deletes downloaded post images past the retention window. A failure only
+/// means old files stay a while longer, so the daemon starts anyway. Counts
+/// only: folder names are post codes.
+fn prune_media(paths: &Paths, timer: &dyn Timer) {
+    match MediaStore::new(paths.media.clone()).prune(timer, MEDIA_RETENTION_DAYS) {
+        Ok(r) if r.files > 0 || r.dirs > 0 => tracing::info!(files = r.files, dirs = r.dirs, "pruned old post images"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(kind = e.kind(), "pruning old post images failed: {e}"),
+    }
+}
+
 pub async fn start() -> Result<()> {
     let paths = Paths::resolve()?;
     let config = Config::load(&paths)?;
@@ -41,6 +53,7 @@ pub async fn start() -> Result<()> {
         .with_context(|| format!("port {} is busy: insta is probably already running (pm2 status)", config.port))?;
 
     let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
+    prune_media(&paths, timer.as_ref());
     let queue = Arc::new(SendQueue::new(store.clone(), timer.clone(), Arc::new(ThreadRng)));
     let whisper = Arc::new(OpenAiWhisper::new(OPENAI_BASE, secrets.clone())?);
     let state = Arc::new(AppState::new(Deps {
@@ -50,6 +63,7 @@ pub async fn start() -> Result<()> {
         queue: queue.clone(),
         whisper,
         timer,
+        media: paths.media.clone(),
     }));
     tokio::spawn(queue.clone().run());
     match state.actions().await {

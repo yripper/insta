@@ -1,6 +1,6 @@
 # cli
 
-Last verified: 2026-11-07
+Last verified: 2026-12-11
 
 ## Purpose
 The `insta` binary: the daemon (`start`) and one-off commands.
@@ -15,8 +15,8 @@ The `insta` binary: the daemon (`start`) and one-off commands.
 `start`, `login`, `logout`, `status`, `token`, `set-openai-key`, `probe`.
 
 ## Key methods
-- `daemon::start` (`src/cli/daemon.rs:32`): paths, config, store, bearer token; binds `127.0.0.1:<port>` (a busy port means it's already running: binding is the single-instance guard); builds the send queue (`SystemTimer`, `ThreadRng`), Whisper and `AppState`; spawns the queue worker; tries the session once (log only); serves. On shutdown logs how many unsent jobs were dropped (count only).
-- `ensure_bearer_token` (`src/cli/daemon.rs:21`): 32 random bytes as hex in the keyring.
+- `daemon::start` (`src/cli/daemon.rs:44`): paths, config, store, bearer token; binds `127.0.0.1:<port>` (a busy port means it's already running: binding is the single-instance guard); prunes old post images (`prune_media`, `:36`: `MediaStore::prune` with `MEDIA_RETENTION_DAYS`, logs file/folder counts only, a failure is a `warn` and startup goes on); builds the send queue (`SystemTimer`, `ThreadRng`), Whisper and `AppState` (with `Paths::media` for `get_post` downloads); spawns the queue worker; tries the session once (log only); serves. On shutdown logs how many unsent jobs were dropped (count only).
+- `ensure_bearer_token` (`src/cli/daemon.rs:22`): 32 random bytes as hex in the keyring.
 - `save_login` (`src/cli/mod.rs:69`): `check_credentials` (`:58`, token characters only; the error names the cookie, never its value), then `connector.connect`. `Validated(me)` or, while `HttpInstagram` is a stub, `ValidationPending` (detected with `IgError::is_not_implemented`); any other error aborts without saving. Saves the three cookies and clears the challenge flag. Once the client is implemented, validation starts working with no change here.
 - `login` (`src/cli/mod.rs:92`): devtools instructions (Application > Cookies > https://www.instagram.com), hidden `rpassword` prompts.
 - `set_openai_key` (`src/cli/mod.rs:114`): hidden prompt, saved as `openai_key`.

@@ -1,7 +1,10 @@
 use super::*;
 use crate::domain::clock::fake::{FakeTimer, SeqGaps};
 use crate::domain::send_queue::Step;
-use crate::ig::fake::{FakeData, FakeInstagram, ME_ID, dm, group, hit, me, profile, text, user, voice};
+use crate::ig::fake::{
+    FakeData, FakeInstagram, ME_ID, dm, group, hit, me, photo_item, post, profile, self_chat, text, user, video_item,
+    voice,
+};
 use crate::ig::types::IgError;
 use crate::whisper::WhisperError;
 use crate::whisper::fake::FakeWhisper;
@@ -17,6 +20,8 @@ struct Rig {
     store: Arc<Store>,
     queue: Arc<SendQueue>,
     whisper: Arc<FakeWhisper>,
+    /// Temp home whose `media/` get_post downloads into; removed on drop.
+    home: tempfile::TempDir,
     a: Actions,
 }
 
@@ -46,14 +51,20 @@ fn data() -> FakeData {
 }
 
 fn rig_with(d: FakeData, whisper: FakeWhisper) -> Rig {
+    rig_as(d, whisper, me())
+}
+
+fn rig_as(d: FakeData, whisper: FakeWhisper, me: Me) -> Rig {
+    let home = tempfile::tempdir().unwrap();
     let api = Arc::new(FakeInstagram::new(d));
     let store = Arc::new(Store::open_in_memory().unwrap());
     let timer = Arc::new(FakeTimer::at(NOW * 1000));
     let queue = Arc::new(SendQueue::new(store.clone(), timer.clone(), Arc::new(SeqGaps::new(&[20_000]))));
     queue.attach(api.clone());
     let whisper = Arc::new(whisper);
-    let a = Actions::new(api.clone(), store.clone(), me(), queue.clone(), whisper.clone(), timer);
-    Rig { api, store, queue, whisper, a }
+    let a =
+        Actions::new(api.clone(), store.clone(), me, queue.clone(), whisper.clone(), timer, home.path().join("media"));
+    Rig { api, store, queue, whisper, home, a }
 }
 
 fn rig() -> Rig {
@@ -359,4 +370,255 @@ async fn get_profile_by_handle_or_link_with_chat_id() {
     assert!(matches!(r.a.get_profile("@nobody").await, Err(Error::Invalid(m)) if m.contains("no account")));
     assert!(r.a.get_profile("bad name").await.is_err());
     assert_eq!(r.api.count("profile"), 2, "an invalid name never reaches Instagram");
+}
+
+// --- Self-chat ---
+
+fn selfuser() -> Me {
+    Me { user_id: ME_ID.into(), username: "selfuser".into() }
+}
+
+fn self_chat_data() -> FakeData {
+    let mut d = data();
+    let mut t = self_chat("TH050", us(NOW - 5), true);
+    t.web_id = Some("2050".into());
+    d.threads.insert(0, t);
+    d.messages.insert("TH050".into(), vec![text("I050", us(NOW - 5), ME_ID, "fake saved note")]);
+    d
+}
+
+fn self_rig() -> Rig {
+    rig_as(self_chat_data(), FakeWhisper::new(Ok(String::new())), selfuser())
+}
+
+#[tokio::test]
+async fn the_self_chat_resolves_by_me_own_username_id_and_link() {
+    let r = self_rig();
+    for name in ["me", "@selfuser", "TH050", "2050", "https://www.instagram.com/direct/t/2050/"] {
+        let h = r.a.read_history(name, 10, None).await.unwrap();
+        assert_eq!(h.chat_id, "TH050", "{name}");
+        assert_eq!(h.chat, "me (@selfuser)");
+        assert!(matches!(h.messages[0].from, crate::domain::render::Sender::Me(_)));
+    }
+    assert_eq!(r.api.count("mark_seen"), 0, "reading the self-chat marks nothing seen");
+}
+
+#[tokio::test]
+async fn the_self_chat_is_listed_marked_and_never_pending() {
+    let r = self_rig();
+    let all = r.a.list_chats(None, None, 30).await.unwrap();
+    let me_chat = all.iter().find(|c| c.id == "TH050").unwrap();
+    assert!(me_chat.is_self);
+    assert_eq!((me_chat.name.as_str(), me_chat.username.as_str()), ("me (@selfuser)", "selfuser"));
+    let json = serde_json::to_value(me_chat).unwrap();
+    assert_eq!(json["self"], true);
+    assert!(serde_json::to_value(all.iter().find(|c| c.id == "TH001").unwrap()).unwrap().get("self").is_none());
+
+    let only = r.a.list_chats(Some("me"), None, 30).await.unwrap();
+    assert_eq!(only.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH050"]);
+
+    // Even with an unread item from "someone else", it's never owed.
+    r.api.data.lock().unwrap().threads[0].last_item_from_me = false;
+    let p = r.a.pending(None).await.unwrap();
+    assert!(p.chats.iter().all(|c| c.id != "TH050"));
+}
+
+#[tokio::test]
+async fn voice_and_category_refuse_the_self_chat_but_labels_are_harmless() {
+    let r = self_rig();
+    for err in [
+        r.a.get_voice("me").await.unwrap_err(),
+        r.a.set_category("me", "friends").await.unwrap_err(),
+        r.a.save_chat_notes("me", "fake notes").await.unwrap_err(),
+        r.a.get_my_messages(Some("me"), None, 10).await.unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("themselves"), "{err}");
+    }
+    assert_eq!(r.store.thread_state("TH050").unwrap().category, "general");
+    r.a.set_label("me", LabelKind::Done, None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn category_voice_samples_skip_the_self_chat() {
+    let r = self_rig();
+    r.a.list_chats(None, None, 30).await.unwrap();
+    // Leave the self-chat as the only other general chat, so a sample would reach it.
+    r.a.set_category("bo", "work").await.unwrap();
+    r.a.set_category("cy", "work").await.unwrap();
+    let got = r.a.get_my_messages(None, Some("general"), 60).await.unwrap();
+    assert!(r.api.count("thread TH001") > 0);
+    assert!(got.iter().all(|m| m.chat_id != "TH050"));
+    assert_eq!(r.api.count("thread TH050"), 0);
+}
+
+// --- Posts ---
+
+const CDN: &str = "https://scontent.cdninstagram.com/fake";
+const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+
+fn grid_post(i: usize) -> Post {
+    let mut p = post(
+        &format!("P{i:03}"),
+        user("U001", "ana", "Ana Example"),
+        1_700_000_000 - i as i64,
+        Some("fake caption"),
+        vec![photo_item(&format!("{CDN}/{i}.jpg"))],
+    );
+    p.pinned = i == 1;
+    p
+}
+
+fn posts_data() -> FakeData {
+    let mut d = data();
+    d.grids.insert("ana".into(), (1..=15).map(grid_post).collect());
+    d.grids.insert("empty".into(), vec![]);
+    d.grids.insert("hidden".into(), vec![]);
+    d.profiles.insert("empty".into(), profile("U010", "empty", 5));
+    let mut hidden = profile("U011", "hidden", 5);
+    hidden.is_private = true;
+    d.profiles.insert("hidden".into(), hidden);
+    let carousel = post(
+        "P100",
+        user("U001", "ana", "Ana Example"),
+        1_700_000_000,
+        Some("fake full caption"),
+        vec![photo_item(&format!("{CDN}/1.jpg")), video_item(&format!("{CDN}/2.jpg"), 61_400)],
+    );
+    d.posts.insert("P100".into(), carousel);
+    d.media.insert(format!("{CDN}/1.jpg"), JPEG.to_vec());
+    d.media.insert(format!("{CDN}/2.jpg"), JPEG.to_vec());
+    d
+}
+
+fn posts_rig() -> Rig {
+    rig_with(posts_data(), FakeWhisper::new(Ok(String::new())))
+}
+
+fn positions(l: &PostList) -> Vec<usize> {
+    l.posts.iter().map(|p| p.position).collect()
+}
+
+#[tokio::test]
+async fn list_posts_numbers_the_grid_across_pages_with_pinned_flagged() {
+    let r = posts_rig();
+    let first = r.a.list_posts("@ana", 12, None).await.unwrap();
+    assert_eq!(first.user, "ana");
+    assert_eq!(positions(&first), (1..=12).collect::<Vec<_>>());
+    assert!(first.posts[0].pinned && !first.posts[1].pinned);
+    let p = &first.posts[0];
+    assert_eq!((p.code.as_str(), p.link.as_str()), ("P001", "https://www.instagram.com/p/P001/"));
+    assert_eq!((p.kind, p.items, p.like_count, p.comment_count), (PostKind::Photo, 1, Some(3), Some(1)));
+    assert_eq!(p.date, "2023-11-14T22:13:19Z");
+    let next = r.a.list_posts("https://www.instagram.com/ana/", 12, first.next_cursor.as_deref()).await.unwrap();
+    assert_eq!(positions(&next), [13, 14, 15]);
+    assert_eq!(next.next_cursor, None);
+    assert_eq!(r.api.count("user_posts"), 2);
+    assert_eq!(r.api.count("profile"), 0, "a non-empty grid never fetches the profile");
+}
+
+#[tokio::test]
+async fn list_posts_caps_the_limit_and_resumes_mid_page() {
+    let r = posts_rig();
+    assert_eq!(r.a.list_posts("ana", 50, None).await.unwrap().posts.len(), POSTS_PAGE);
+    let five = r.a.list_posts("ana", 5, None).await.unwrap();
+    assert_eq!(positions(&five), [1, 2, 3, 4, 5]);
+    let more = r.a.list_posts("ana", 12, five.next_cursor.as_deref()).await.unwrap();
+    assert_eq!(positions(&more), (6..=12).collect::<Vec<_>>());
+    assert_eq!(more.posts[0].code, "P006");
+    let rest = r.a.list_posts("ana", 12, more.next_cursor.as_deref()).await.unwrap();
+    assert_eq!(positions(&rest), [13, 14, 15]);
+    assert!(matches!(r.a.list_posts("ana", 12, Some("garbage")).await, Err(Error::Invalid(_))));
+}
+
+#[tokio::test]
+async fn list_posts_cuts_long_captions_on_char_boundaries() {
+    let mut d = posts_data();
+    let long = "é".repeat(400);
+    let grid = d.grids.get_mut("ana").unwrap();
+    grid[0].caption = Some(long);
+    grid[1].caption = Some("short".into());
+    grid[2].caption = None;
+    let r = rig_with(d, FakeWhisper::new(Ok(String::new())));
+    let l = r.a.list_posts("ana", 3, None).await.unwrap();
+    let cut = l.posts[0].caption.as_deref().unwrap();
+    assert_eq!(cut.chars().count(), 301);
+    assert!(cut.ends_with("é…"));
+    assert_eq!(l.posts[1].caption.as_deref(), Some("short"));
+    assert_eq!(l.posts[2].caption, None);
+    assert_eq!(preview(&"a".repeat(300), 300), "a".repeat(300), "exactly at the limit isn't cut");
+}
+
+#[tokio::test]
+async fn list_posts_errors_for_unknown_and_hidden_accounts() {
+    let r = posts_rig();
+    let err = r.a.list_posts("@nobody", 12, None).await.unwrap_err().to_string();
+    assert!(err.contains("no account @nobody"), "{err}");
+    assert_eq!(r.api.count("profile"), 0);
+
+    let err = r.a.list_posts("@hidden", 12, None).await.unwrap_err().to_string();
+    assert!(err.contains("private account you don't follow"), "{err}");
+    assert_eq!(r.api.count("profile hidden"), 1, "profile checked only for an empty grid");
+
+    let empty = r.a.list_posts("@empty", 12, None).await.unwrap();
+    assert!(empty.posts.is_empty() && empty.next_cursor.is_none(), "an empty public profile is just empty");
+    assert!(matches!(r.a.list_posts("instagram.com/direct/t/1/", 12, None).await, Err(Error::Invalid(_))));
+}
+
+#[tokio::test]
+async fn get_post_by_link_or_code() {
+    let r = posts_rig();
+    for reference in ["P100", "https://www.instagram.com/reel/P100/?igsh=fake", "instagram.com/p/P100/"] {
+        let p = r.a.get_post(reference, false).await.unwrap();
+        assert_eq!(p.code, "P100");
+        assert_eq!(p.link, "https://www.instagram.com/p/P100/");
+        assert_eq!(p.author.username, "ana");
+        assert_eq!(p.kind, PostKind::Carousel);
+        assert_eq!(p.caption.as_deref(), Some("fake full caption"));
+        assert_eq!(p.date, "2023-11-14T22:13:20Z");
+        let items: Vec<(u32, bool, Option<u64>)> =
+            p.items.iter().map(|i| (i.index, i.is_video, i.duration_secs)).collect();
+        assert_eq!(items, [(1, false, None), (2, true, Some(61))]);
+        assert!(p.items.iter().all(|i| i.path.is_none()));
+    }
+    assert_eq!(r.api.count("fetch_media"), 0, "nothing downloaded without download");
+}
+
+#[tokio::test]
+async fn get_post_refuses_bad_refs_without_calling_and_reports_missing_posts() {
+    let r = posts_rig();
+    for bad in ["https://example.com/p/P100/", "../etc", "instagram.com/stories/ana/1/"] {
+        assert!(matches!(r.a.get_post(bad, true).await, Err(Error::Invalid(_))), "{bad}");
+    }
+    assert!(r.api.calls().is_empty());
+    let err = r.a.get_post("P404", false).await.unwrap_err().to_string();
+    assert!(err.contains("not found") && err.contains("private account"), "{err}");
+}
+
+#[tokio::test]
+async fn get_post_downloads_images_and_video_covers_once() {
+    let r = posts_rig();
+    let media = r.home.path().join("media");
+    let p = r.a.get_post("P100", true).await.unwrap();
+    let paths: Vec<String> = p.items.iter().map(|i| i.path.clone().unwrap()).collect();
+    assert_eq!(paths[0], media.join("P100").join("1.jpg").to_string_lossy());
+    assert_eq!(paths[1], media.join("P100").join("2.jpg").to_string_lossy(), "the video's cover");
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap(), JPEG);
+    }
+    assert_eq!(r.api.count("fetch_media"), 2);
+    assert!(r.api.calls().iter().all(|c| !c.ends_with(".mp4")), "video bytes are never fetched");
+
+    let again = r.a.get_post("P100", true).await.unwrap();
+    assert_eq!(again.items.iter().map(|i| i.path.clone().unwrap()).collect::<Vec<_>>(), paths);
+    assert_eq!(r.api.count("fetch_media"), 2, "a second download reuses the files");
+}
+
+#[tokio::test]
+async fn get_post_refuses_an_image_over_the_cap() {
+    let mut d = posts_data();
+    d.media.insert(format!("{CDN}/1.jpg"), vec![0xFF; IMAGE_CAP + 1]);
+    let r = rig_with(d, FakeWhisper::new(Ok(String::new())));
+    assert!(r.a.get_post("P100", true).await.is_err());
+    assert!(!r.home.path().join("media").join("P100").join("1.jpg").exists());
 }

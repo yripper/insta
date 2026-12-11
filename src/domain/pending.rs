@@ -31,7 +31,9 @@ pub fn label_active(label: &Label, thread: &Thread, now: i64) -> bool {
 
 pub fn is_pending(c: &Candidate, now: i64) -> bool {
     let t = &c.thread;
+    // The self-chat has no other person: nothing there is ever owed.
     !t.is_group
+        && !t.is_self
         && t.peer.is_some()
         && !t.last_item_from_me
         && !is_muted(c)

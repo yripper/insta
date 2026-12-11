@@ -1,13 +1,13 @@
 //! Which 1:1 chat the user means ("TH001", an instagram.com/direct/t/… link,
-//! "@ana", "ana"), backed by the thread cache, which is refreshed from the
-//! inbox. Names not among the recent chats are looked for further back, and
+//! "@ana", "ana", or "me" for the user's chat with themselves), backed by the
+//! thread cache, which is refreshed from the inbox. Names not among the recent chats are looked for further back, and
 //! Instagram's people search covers the rest.
 
 use std::sync::{Arc, Mutex};
 
 use super::errors::{Error, Result};
 use crate::ig::InstagramApi;
-use crate::ig::types::{Thread, UserHit};
+use crate::ig::types::{Me, Thread, UserHit};
 use crate::store::{CachedThread, Store};
 
 /// Inbox reads are paced and Instagram is touchy: re-list at most every 10 min.
@@ -22,6 +22,8 @@ pub const INBOX_PAGES: usize = 3;
 pub const DEEP_PAGES: usize = 12;
 /// A deep scan is reused this long, so a string of lookups costs one scan.
 const DEEP_SCAN_TTL: i64 = 300;
+/// What names the self-chat, besides the user's own @username.
+pub const SELF_CHAT: &str = "me";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resolved {
@@ -45,6 +47,16 @@ pub fn direct_id(query: &str) -> Option<String> {
     link_id(q).or_else(|| (!q.is_empty() && q.bytes().all(|b| b.is_ascii_digit())).then(|| q.to_string()))
 }
 
+/// Whether `query` is the self-chat's name (`me`, any case, no `@`).
+pub fn is_self_query(query: &str) -> bool {
+    query.trim().eq_ignore_ascii_case(SELF_CHAT)
+}
+
+/// A thread insta handles: a 1:1 chat with someone, or the self-chat.
+pub fn is_one_on_one(t: &Thread) -> bool {
+    !t.is_group && (t.peer.is_some() || t.is_self)
+}
+
 fn is_id_of(t: &CachedThread, id: &str) -> bool {
     t.thread_id == id || t.web_id.as_deref() == Some(id)
 }
@@ -61,6 +73,10 @@ pub fn resolve(query: &str, threads: &[CachedThread]) -> Resolved {
     }
     if let Some(t) = threads.iter().find(|t| is_id_of(t, q)) {
         return Resolved::One(t.clone());
+    }
+    // "me" never falls through to names: it would match any "James".
+    if is_self_query(q) {
+        return threads.iter().find(|t| t.is_self).map_or(Resolved::None, |t| Resolved::One(t.clone()));
     }
     let by_username = q.starts_with('@');
     let q = q.trim_start_matches('@').to_lowercase();
@@ -87,15 +103,25 @@ pub fn resolve(query: &str, threads: &[CachedThread]) -> Resolved {
     }
 }
 
-/// Cache row for a 1:1 thread; groups and peerless threads have none.
-pub fn to_cached(t: &Thread, now: i64) -> Option<CachedThread> {
-    let peer = t.peer.as_ref().filter(|_| !t.is_group)?;
+/// Cache row for a 1:1 thread or the self-chat (which stands under the
+/// user's own id and username, so `@<own username>` finds it); groups and
+/// other peerless threads have none.
+pub fn to_cached(t: &Thread, me: &Me, now: i64) -> Option<CachedThread> {
+    if t.is_group {
+        return None;
+    }
+    let (peer_id, username, full_name) = match (&t.peer, t.is_self) {
+        (_, true) => (me.user_id.clone(), me.username.clone(), String::new()),
+        (Some(p), false) => (p.id.clone(), p.username.clone(), p.full_name.clone()),
+        (None, false) => return None,
+    };
     Some(CachedThread {
         thread_id: t.id.clone(),
-        peer_id: peer.id.clone(),
-        username: peer.username.clone(),
-        full_name: peer.full_name.clone(),
+        peer_id,
+        username,
+        full_name,
         web_id: t.web_id.clone(),
+        is_self: t.is_self,
         fetched_at: now,
     })
 }
@@ -126,8 +152,16 @@ pub fn person_name(p: &UserHit) -> String {
     if p.full_name.is_empty() { format!("@{}", p.username) } else { format!("@{} ({})", p.username, p.full_name) }
 }
 
-/// `@username (Full Name)`, how a chat is shown to the user.
+/// `@username (Full Name)`, how a chat is shown to the user; `me (@username)`
+/// for the self-chat (just `me` when whoami had no username and fell back to the id).
 pub fn display_name(c: &CachedThread) -> String {
+    if c.is_self {
+        return if c.username.is_empty() || c.username == c.peer_id {
+            SELF_CHAT.to_string()
+        } else {
+            format!("{SELF_CHAT} (@{})", c.username)
+        };
+    }
     if c.full_name.is_empty() { format!("@{}", c.username) } else { format!("@{} ({})", c.username, c.full_name) }
 }
 
@@ -145,17 +179,19 @@ fn chats_with(people: &[UserHit], threads: &[CachedThread]) -> Resolved {
 pub struct Directory {
     api: Arc<dyn InstagramApi>,
     store: Arc<Store>,
+    /// The logged-in user, who the self-chat is cached under.
+    me: Me,
     /// The last deep scan and when it ran (unix seconds). Memory only.
     deep: Mutex<Option<(i64, Vec<Thread>)>>,
 }
 
 impl Directory {
-    pub fn new(api: Arc<dyn InstagramApi>, store: Arc<Store>) -> Directory {
-        Directory { api, store, deep: Mutex::new(None) }
+    pub fn new(api: Arc<dyn InstagramApi>, store: Arc<Store>, me: Me) -> Directory {
+        Directory { api, store, me, deep: Mutex::new(None) }
     }
 
-    /// Reads the newest inbox pages and caches their 1:1 threads. Returns the
-    /// 1:1 threads, newest first.
+    /// Reads the newest inbox pages and caches their 1:1 threads and the
+    /// self-chat. Returns those threads, newest first.
     pub async fn refresh(&self, now: i64) -> Result<Vec<Thread>> {
         self.scan(INBOX_PAGES, now).await
     }
@@ -175,18 +211,27 @@ impl Directory {
     }
 
     /// One thread by insta's id or its web link id, straight from Instagram,
-    /// wherever it is in the inbox. Caches it. Groups are refused.
+    /// wherever it is in the inbox. Caches it. Groups are refused; the
+    /// self-chat is not.
     pub async fn lookup_id(&self, id: &str, now: i64) -> Result<Option<Thread>> {
         let Some(t) = self.api.thread_info(id).await? else {
             return Ok(None);
         };
-        if t.is_group || t.peer.is_none() {
+        if t.is_group {
             return Err(Error::Invalid("that chat is a group; insta only handles one-on-one chats".into()));
         }
-        if let Some(c) = to_cached(&t, now) {
-            self.store.put_threads(&[c])?;
-        }
+        let Some(c) = to_cached(&t, &self.me, now) else {
+            return Err(Error::Invalid(
+                "that chat has no other person in it; insta only handles one-on-one chats".into(),
+            ));
+        };
+        self.store.put_threads(&[c])?;
         Ok(Some(t))
+    }
+
+    /// Cache row for `t`, the self-chat under the user's own name.
+    pub fn cached(&self, t: &Thread) -> Option<CachedThread> {
+        to_cached(t, &self.me, 0)
     }
 
     /// People matching `query` in Instagram's search. A search failure that
@@ -208,13 +253,13 @@ impl Directory {
         let mut cursor: Option<String> = None;
         for _ in 0..pages {
             let page = self.api.inbox(cursor.as_deref(), INBOX_PAGE).await?;
-            out.extend(page.threads.into_iter().filter(|t| !t.is_group && t.peer.is_some()));
+            out.extend(page.threads.into_iter().filter(is_one_on_one));
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
         }
-        let cached: Vec<CachedThread> = out.iter().filter_map(|t| to_cached(t, now)).collect();
+        let cached: Vec<CachedThread> = out.iter().filter_map(|t| to_cached(t, &self.me, now)).collect();
         self.store.put_threads(&cached)?;
         self.store.set_inbox_listed(now)?;
         Ok(out)
@@ -241,7 +286,7 @@ impl Directory {
         }
         if let Some(id) = direct_id(query) {
             let t = self.lookup_id(&id, now).await?;
-            return Ok(t.and_then(|t| to_cached(&t, now)).map_or(Resolved::None, Resolved::One));
+            return Ok(t.and_then(|t| to_cached(&t, &self.me, now)).map_or(Resolved::None, Resolved::One));
         }
         self.deep_scan(now).await?;
         Ok(resolve(query, &self.store.cached_threads()?))
@@ -253,7 +298,8 @@ impl Directory {
     pub async fn resolve_one(&self, query: &str, now: i64) -> Result<CachedThread> {
         let mut r = self.resolve(query, now).await?;
         let mut people = vec![];
-        if r == Resolved::None && direct_id(query).is_none() {
+        // Searching Instagram for people named "me" would only suggest strangers.
+        if r == Resolved::None && direct_id(query).is_none() && !is_self_query(query) {
             people = self.search_people(query).await?;
             r = chats_with(&people, &self.store.cached_threads()?);
         }
