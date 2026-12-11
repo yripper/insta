@@ -71,7 +71,9 @@ resp: `data.fetch__SlideMailbox.threads_by_folder` (same edges/page_info shape).
 
 ### Thread object (inbox and detail)
 - `id` (== `thread_fbid`): the thread id for **messages, send, mark seen**. Use this as insta's thread id.
-- `thread_key`: a second id; only `IGDThreadDetailQuery` takes it. Not needed (see message list).
+- `thread_key`: a second id, and **the id in web links**: `instagram.com/direct/t/<thread_key>`
+  (checked 2026-11-07: a link the user opened matched the `thread_key` of the inbox thread whose `id`
+  insta used). insta caches it as the chat's `web_id`.
 - `thread_id`: a third (legacy) id; unused.
 - `is_group: bool`; `thread_subtype` e.g. `IG_ONLY_ONE_TO_ONE`, `IG_BUSINESS_ACCOUNT_ONE_TO_ONE`, `IGD_GROUP`.
 - `folder` (`PRIMARY`…), `system_folder` (`INBOX`).
@@ -143,6 +145,54 @@ app fired a mark-seen right before the send mutation.
 `GET <attachment_cdn_url>` on `*.fbsbx.com`: a signed URL (has an `oe=` expiry), works **without cookies**
 → `video/mp4` (AAC audio, ~300 KB for a short note). Whisper accepts mp4. The URL expires, so fetch the
 message fresh before downloading.
+
+### One thread by id or link id
+name `IGDThreadDetailQuery`, doc_id `28655271404173792`
+vars: `{min_uq_seq_id: null, thread_fbid: <thread_key OR id>,
+  __relay_internal__pv__IGDEnableOffMsysChatThemesQErelayprovider: false,
+  __relay_internal__pv__IGDInitialMessagePageCountrelayprovider: 1}`
+resp: `data.get_slide_thread_nullable.as_ig_direct_thread`: the thread object (`id`, `thread_key`, `thread_id`,
+`is_group`, `users[] {id, pk, username, full_name, …}`, `viewer {id, username, interop_messaging_user_fbid}`,
+`slide_messages` (1 message), `slide_read_receipts`, `last_activity_timestamp_ms`, `marked_as_unread`; no `is_muted`).
+- Replayed 2026-11-07: `thread_fbid` accepts **either** the `thread_key` or the `id`; both return the same thread.
+  An unknown id returns `get_slide_thread_nullable: null` (no error).
+- It's a query: the web client fires it for each of the 15 inbox threads when the inbox loads (prefetch),
+  so it doesn't mark seen.
+
+### DM search (people)
+The search box in /direct fires, as the user types:
+`GET /api/v1/direct_v2/ranked_recipients/?mode=universal&query=<q>&show_threads=true&__a=1&fb_dtsg_ag=<async token>&…`
+(the web client adds many `__*` tracking params; not needed). Also `search_secondary` (message content search)
+and the GraphQL `IGDInboxSearchNullStateQuery` (suggestions before typing); insta uses neither.
+- Headers: `X-IG-App-ID`, `Sec-Fetch-Site: same-origin`, `X-CSRFToken`, cookies.
+- Bisected 2026-11-07 from a plain client: without `__a=1` → HTML. With `__a=1` but no `fb_dtsg_ag` →
+  `{"error": 1357004, "errorSummary": …, "errorDescription": "close and reopen the browser window"}`.
+- `fb_dtsg_ag` = `async_get_token` from the inbox HTML: `"DTSGInitialData",[],{"token":"<fb_dtsg>","async_get_token":"<token>"}`.
+- resp (prefixed `for (;;);`): `{__ar, rid, payload: {ranked_recipients: [{user: {pk (number), pk_id, id, username,
+  full_name, is_private, is_verified, interop_messaging_user_fbid, friendship_status {following, followed_by, …}}}],
+  section_order, rank_token, …}, lid}`.
+- With `show_threads=true` it still returned only `user` entries (checked with the username of an existing chat):
+  **no thread ids**. Going from a user to their chat means finding a thread whose `users[].id` is that `pk`.
+  The web client opens a chat from a result by navigating to it, which marks it seen, so that path wasn't
+  captured and insta doesn't use it.
+
+### Profile
+Two steps, as the profile page itself does:
+1. `GET https://www.instagram.com/<username>/` (navigation headers, like the inbox HTML). The page embeds
+   `"profile_id":"<user id>"`. A username with no account still answers 200 but without `profile_id`.
+2. name `PolarisProfilePageContentQuery`, doc_id `40158838120366999`
+   vars (all required; with `id` only → `missing_required_variable_value`; a bad id → `field_exception`):
+   `{enable_integrity_filters: true, id: <user id>,
+     __relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider: true,
+     __relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider: false,
+     __relay_internal__pv__PolarisProfileInformTreatmentBannerEnabledrelayprovider: false,
+     __relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider: false,
+     __relay_internal__pv__PolarisProfileRingsGradientEnabledrelayprovider: true,
+     __relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider: true,
+     __relay_internal__pv__PolarisShortDramaEnabledrelayprovider: true}`
+   resp: `data.user {pk, id, username, full_name, biography, external_url, category, follower_count,
+   following_count, media_count, is_private, is_verified, is_business, friendship_status {following, followed_by, …},
+   bio_links[], profile_pic_url, …}`, `data.viewer`. Replayed from a plain client 2026-11-07.
 
 ## Errors (not yet observed; best guesses to confirm)
 - Logged out / dead session: the inbox HTML has no DTSG token (and the `<html>` class has `not-logged-in`)

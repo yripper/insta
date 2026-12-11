@@ -41,7 +41,7 @@ pub fn is_pending(c: &Candidate, now: i64) -> bool {
 /// Pending chats, newest activity first.
 pub fn select_pending(cands: Vec<Candidate>, now: i64) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = cands.into_iter().filter(|c| is_pending(c, now)).collect();
-    out.sort_by(|a, b| b.thread.last_activity_ts.cmp(&a.thread.last_activity_ts));
+    out.sort_by_key(|a| std::cmp::Reverse(a.thread.last_activity_ts));
     out
 }
 

@@ -126,6 +126,7 @@ async fn category_sample_reads_at_most_three_other_threads() {
             peer_id: format!("U{i}"),
             username: format!("u{i}"),
             full_name: String::new(),
+            web_id: None,
             fetched_at: 100 - i as i64,
         })
         .collect();

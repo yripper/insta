@@ -11,8 +11,15 @@ pub enum Error {
     Whisper(#[from] WhisperError),
     #[error("\"{query}\" matches several chats: {}. Ask the user which one and pass its id.", candidates.join(", "))]
     Ambiguous { query: String, candidates: Vec<String> },
-    #[error("no 1:1 chat matches \"{0}\". Try list_chats or a shorter part of the name.")]
+    #[error(
+        "no 1:1 chat matches \"{0}\". Try list_chats, a shorter part of the name, or the chat's instagram.com/direct/t/… link."
+    )]
     NotFound(String),
+    #[error(
+        "no 1:1 chat with \"{query}\" among the newest ~235 chats. Instagram accounts matching it: {}. get_profile shows one. If the chat is older, pass its instagram.com/direct/t/… link.",
+        people.join(", ")
+    )]
+    NoChat { query: String, people: Vec<String> },
     #[error("{0}")]
     Invalid(String),
     #[error("local store error: {0}")]
@@ -31,7 +38,7 @@ impl Error {
             Error::Ig(IgError::Decode(_)) => "decode",
             Error::Whisper(_) => "whisper",
             Error::Ambiguous { .. } => "ambiguous",
-            Error::NotFound(_) => "not_found",
+            Error::NotFound(_) | Error::NoChat { .. } => "not_found",
             Error::Invalid(_) => "invalid",
             Error::Store(_) => "store",
         }

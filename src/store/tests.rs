@@ -9,6 +9,7 @@ fn cached(id: &str, user: &str, at: i64) -> CachedThread {
         peer_id: format!("P{id}"),
         username: user.into(),
         full_name: format!("{user} name"),
+        web_id: None,
         fetched_at: at,
     }
 }
@@ -127,4 +128,37 @@ fn old_own_activity_is_pruned() {
     let old = (NOW - OWN_ACTIVITY_KEEP_SECS - 1) * 1_000_000;
     s.record_own_activity("TH001", &[("I001".into(), old)], NOW).unwrap();
     assert_eq!(s.own_count_in_thread("TH001", 0).unwrap(), 0);
+}
+
+#[test]
+fn web_ids_round_trip_and_inbox_listing_time_is_kept_apart() {
+    let s = Store::open_in_memory().unwrap();
+    let mut t = cached("TH001", "ana", 10);
+    t.web_id = Some("W001".into());
+    s.put_threads(&[t, cached("TH002", "bo", 20)]).unwrap();
+    let all = s.cached_threads().unwrap();
+    assert_eq!(all.iter().find(|t| t.thread_id == "TH001").unwrap().web_id.as_deref(), Some("W001"));
+    assert_eq!(all.iter().find(|t| t.thread_id == "TH002").unwrap().web_id, None);
+    assert_eq!(s.inbox_listed_at().unwrap(), None, "caching rows doesn't count as listing the inbox");
+    s.set_inbox_listed(30).unwrap();
+    assert_eq!(s.inbox_listed_at().unwrap(), Some(30));
+}
+
+#[test]
+fn a_version_one_database_gains_the_web_id_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_cache (thread_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL, username TEXT NOT NULL,
+             full_name TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+             INSERT INTO thread_cache VALUES ('TH001', 'U001', 'ana', '', 5);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    let all = s.cached_threads().unwrap();
+    assert_eq!((all[0].thread_id.as_str(), all[0].web_id.as_deref()), ("TH001", None));
 }

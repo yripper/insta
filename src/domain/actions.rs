@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::clock::Timer;
-use super::directory::{Directory, display_name, to_cached};
+use super::directory::{Directory, direct_id, display_name, profile_username, to_cached};
 use super::errors::{Error, Result};
 use super::pending::{Candidate, is_muted, label_active, select_pending};
 use super::render::{RenderedMessage, duration, render_message, rfc3339};
@@ -17,7 +17,7 @@ use super::voice::{
     stale_profiles, valid_category, voice_context,
 };
 use crate::ig::InstagramApi;
-use crate::ig::types::{Me, Message, MessageKind, Micros, Thread, User};
+use crate::ig::types::{Me, Message, MessageKind, Micros, Profile, Thread, User, UserHit};
 use crate::store::{CachedThread, Label, LabelKind, Store, WatchLevel};
 use crate::whisper::{MAX_AUDIO_BYTES, Transcriber, audio_file_name};
 
@@ -43,6 +43,28 @@ pub struct ChatSummary {
     pub category: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
+    /// The chat on instagram.com, when Instagram gave its web id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// A person from Instagram's search, with the chat insta knows with them.
+#[derive(Debug, Serialize)]
+pub struct PersonReport {
+    #[serde(flatten)]
+    pub person: UserHit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProfileReport {
+    #[serde(flatten)]
+    pub profile: Profile,
+    pub link: String,
+    /// The 1:1 chat with them, when insta has seen one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +158,27 @@ fn peer_of(c: &CachedThread) -> User {
     User { id: c.peer_id.clone(), username: c.username.clone(), full_name: c.full_name.clone() }
 }
 
+pub fn web_link(web_id: &str) -> String {
+    format!("https://www.instagram.com/direct/t/{web_id}/")
+}
+
+fn check_category(category: Option<&str>) -> Result<()> {
+    match category {
+        Some(c) if !valid_category(c) => Err(Error::Invalid("category must match ^[a-z0-9_-]{1,32}$".into())),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a thread is what `query` names: its id, its web id or link, or
+/// part of the peer's username or name.
+fn thread_matches(t: &Thread, query: &str) -> bool {
+    if let Some(id) = direct_id(query) {
+        return t.id == id || t.web_id.as_deref() == Some(id.as_str());
+    }
+    let q = query.trim().trim_start_matches('@').to_lowercase();
+    t.id == query.trim() || (!q.is_empty() && thread_name(t).to_lowercase().contains(&q))
+}
+
 fn check_len(what: &str, body: &str, max: usize) -> Result<()> {
     let n = body.chars().count();
     if n == 0 || n > max {
@@ -191,30 +234,97 @@ impl Actions {
             muted: is_muted(&c),
             category: c.state.category,
             label: c.label,
+            link: c.thread.web_id.as_deref().map(web_link),
         }
     }
 
-    /// Recent 1:1 chats, newest first. Muted ones only show when searched for.
-    pub async fn list_chats(&self, query: Option<&str>, limit: usize) -> Result<Vec<ChatSummary>> {
-        let threads = self.dir.refresh(self.now()).await?;
-        let q = query.map(|q| q.trim().trim_start_matches('@').to_lowercase()).filter(|q| !q.is_empty());
+    /// Summaries of the threads that match `query` (all but muted ones
+    /// without a query) and are in `category`.
+    fn summaries(&self, threads: Vec<Thread>, query: Option<&str>, category: Option<&str>) -> Result<Vec<ChatSummary>> {
         let mut out = Vec::new();
         for t in threads {
+            let named = query.is_none_or(|q| thread_matches(&t, q));
             let s = self.summary(self.candidate(t)?);
-            let hit = match &q {
-                Some(q) => s.name.to_lowercase().contains(q) || s.id == *q,
-                None => !s.muted,
-            };
-            if hit {
+            let shown = if query.is_some() { named } else { !s.muted };
+            if shown && category.is_none_or(|c| s.category == c) {
                 out.push(s);
             }
+        }
+        Ok(out)
+    }
+
+    /// Recent 1:1 chats, newest first. Muted ones only show when searched for.
+    /// A query that matches none of them looks further: one thread by id or
+    /// link, otherwise older chats and Instagram's people search.
+    pub async fn list_chats(
+        &self,
+        query: Option<&str>,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChatSummary>> {
+        check_category(category)?;
+        let now = self.now();
+        let q = query.map(str::trim).filter(|q| !q.is_empty());
+        let mut out = self.summaries(self.dir.refresh(now).await?, q, category)?;
+        if let (true, Some(q)) = (out.is_empty(), q) {
+            out = self.older_chats(q, category, now).await?;
         }
         out.truncate(limit);
         Ok(out)
     }
 
+    async fn older_chats(&self, q: &str, category: Option<&str>, now: i64) -> Result<Vec<ChatSummary>> {
+        if let Some(id) = direct_id(q) {
+            let found = self.dir.lookup_id(&id, now).await?;
+            return self.summaries(found.into_iter().collect(), Some(q), category);
+        }
+        let older = self.dir.deep_scan(now).await?;
+        let by_name = self.summaries(older.clone(), Some(q), category)?;
+        if !by_name.is_empty() {
+            return Ok(by_name);
+        }
+        // The chat list's name can be out of date; the search knows them by id.
+        let people = self.dir.search_people(q).await?;
+        let theirs: Vec<Thread> = older
+            .into_iter()
+            .filter(|t| t.peer.as_ref().is_some_and(|p| people.iter().any(|h| h.id == p.id)))
+            .collect();
+        self.summaries(theirs, None, category)
+    }
+
+    /// People on Instagram matching `query`, with the chat insta knows with each.
+    pub async fn search_people(&self, query: &str, limit: usize) -> Result<Vec<PersonReport>> {
+        if query.trim().trim_start_matches('@').trim().is_empty() {
+            return Err(Error::Invalid("query must not be empty".into()));
+        }
+        let cached = self.store.cached_threads()?;
+        let mut hits = self.dir.search_people(query).await?;
+        hits.truncate(limit);
+        Ok(hits
+            .into_iter()
+            .map(|p| {
+                let chat_id = cached.iter().find(|c| c.peer_id == p.id).map(|c| c.thread_id.clone());
+                PersonReport { person: p, chat_id }
+            })
+            .collect())
+    }
+
+    /// A profile by @username or instagram.com/<username> link.
+    pub async fn get_profile(&self, user: &str) -> Result<ProfileReport> {
+        let username = profile_username(user)?;
+        let profile = self
+            .api
+            .profile(&username)
+            .await?
+            .ok_or_else(|| Error::Invalid(format!("Instagram has no account @{username}")))?;
+        let chat_id = self.store.cached_threads()?.into_iter().find(|c| c.peer_id == profile.id).map(|c| c.thread_id);
+        Ok(ProfileReport { link: format!("https://www.instagram.com/{}/", profile.username), chat_id, profile })
+    }
+
     /// Chats waiting on the user, newest first, with their latest messages.
-    pub async fn pending(&self) -> Result<PendingReport> {
+    /// With `category`, only chats in it.
+    pub async fn pending(&self, category: Option<&str>) -> Result<PendingReport> {
+        check_category(category)?;
         let now = self.now();
         let mut cands = Vec::new();
         for t in self.dir.refresh(now).await? {
@@ -225,7 +335,9 @@ impl Actions {
             {
                 self.store.clear_label(&c.thread.id)?;
             }
-            cands.push(c);
+            if category.is_none_or(|cat| c.state.category == cat) {
+                cands.push(c);
+            }
         }
         let mut chats = Vec::new();
         for (i, c) in select_pending(cands, now).into_iter().enumerate() {

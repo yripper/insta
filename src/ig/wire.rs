@@ -5,7 +5,9 @@
 
 use serde_json::Value;
 
-use super::types::{IgError, InboxPage, Message, MessageKind, Micros, SentMessage, Thread, ThreadPage, User};
+use super::types::{
+    IgError, InboxPage, Message, MessageKind, Micros, Profile, SentMessage, Thread, ThreadPage, User, UserHit,
+};
 
 const WEB: &str = "https://www.instagram.com";
 
@@ -67,18 +69,30 @@ fn classify_message(msg: &str) -> IgError {
     }
 }
 
+/// The value after `marker` up to the next quote, if non-empty.
+fn quoted_after(html: &str, marker: &str) -> Option<String> {
+    let start = html.find(marker)? + marker.len();
+    let len = html[start..].find('"')?;
+    (len > 0).then(|| html[start..start + len].to_owned())
+}
+
+/// `"async_get_token":"…"` in the inbox HTML (inside `DTSGInitialData`): the
+/// `fb_dtsg_ag` query parameter REST calls like the DM search need. Without
+/// it they answer error 1357004.
+pub fn extract_async_token(html: &str) -> Option<String> {
+    quoted_after(html, "\"async_get_token\":\"")
+}
+
+/// `"profile_id":"<digits>"` in a profile page's HTML. A username with no
+/// account renders a page without it (still 200).
+pub fn extract_profile_id(html: &str) -> Option<String> {
+    quoted_after(html, "\"profile_id\":\"").filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `"DTSGInitialData",[],{"token":"…"}` in the inbox HTML: the per-session
 /// token every GraphQL POST needs as `fb_dtsg`.
 pub fn extract_dtsg(html: &str) -> Option<String> {
-    for marker in ["\"DTSGInitialData\",[],{\"token\":\"", "\"dtsg\":{\"token\":\""] {
-        if let Some(start) = html.find(marker).map(|i| i + marker.len())
-            && let Some(len) = html[start..].find('"')
-            && len > 0
-        {
-            return Some(html[start..start + len].to_owned());
-        }
-    }
-    None
+    ["\"DTSGInitialData\",[],{\"token\":\"", "\"dtsg\":{\"token\":\""].iter().find_map(|m| quoted_after(html, m))
 }
 
 /// `PolarisDirectInboxQuery` (first page) and
@@ -152,6 +166,7 @@ fn parse_thread(t: &Value, my_fbid: &str) -> Option<Thread> {
     let unread = marked_unread || newest_incoming_ms.is_some_and(|ms| ms > my_watermark_ms);
     Some(Thread {
         id,
+        web_id: non_empty(s(t, "thread_key")),
         is_group,
         peer,
         last_activity_ts: ms_to_micros(s(t, "last_activity_timestamp_ms")),
@@ -267,6 +282,76 @@ pub fn parse_sent(body: &Value) -> Result<SentMessage, IgError> {
     let item_id =
         s(r, "message_id").or_else(|| s(r, "id")).ok_or_else(|| IgError::Decode("send: no message id".into()))?;
     Ok(SentMessage { item_id: item_id.to_owned(), ts: ms_to_micros(s(r, "timestamp_ms")) })
+}
+
+/// `IGDThreadDetailQuery`: one thread by `thread_fbid`, which takes either
+/// the thread id or its `thread_key`. A null thread means no such thread.
+pub fn parse_thread_detail(body: &Value) -> Result<Option<Thread>, IgError> {
+    let root = body
+        .pointer("/data/get_slide_thread_nullable")
+        .ok_or_else(|| IgError::Decode("thread detail: no data".into()))?;
+    let Some(t) = root.get("as_ig_direct_thread").filter(|t| !t.is_null()) else {
+        return Ok(None);
+    };
+    let my_fbid = t.pointer("/viewer/interop_messaging_user_fbid").and_then(Value::as_str).unwrap_or("");
+    Ok(parse_thread(t, my_fbid))
+}
+
+/// Ids arrive as strings in some responses and numbers in others.
+fn id_string(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn flag(v: &Value, pointer: &str) -> bool {
+    v.pointer(pointer).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `ranked_recipients` (the DM search): `payload.ranked_recipients[].user`.
+/// Entries without a user (other result kinds) are skipped.
+pub fn parse_user_hits(payload: &Value) -> Vec<UserHit> {
+    let Some(items) = payload.get("ranked_recipients").and_then(Value::as_array) else {
+        return vec![];
+    };
+    items
+        .iter()
+        .filter_map(|x| x.get("user"))
+        .filter_map(|u| {
+            Some(UserHit {
+                id: id_string(u.get("pk")).or_else(|| id_string(u.get("pk_id")))?,
+                username: non_empty(s(u, "username"))?,
+                full_name: s(u, "full_name").unwrap_or_default().to_owned(),
+                is_private: flag(u, "/is_private"),
+                is_verified: flag(u, "/is_verified"),
+                following: flag(u, "/friendship_status/following"),
+                followed_by: flag(u, "/friendship_status/followed_by"),
+            })
+        })
+        .collect()
+}
+
+/// `PolarisProfilePageContentQuery`: `data.user`. A null user is no profile.
+pub fn parse_profile(body: &Value) -> Option<Profile> {
+    let u = body.pointer("/data/user").filter(|u| !u.is_null())?;
+    let count = |k: &str| u.get(k).and_then(Value::as_u64);
+    Some(Profile {
+        id: id_string(u.get("pk")).or_else(|| id_string(u.get("id")))?,
+        username: non_empty(s(u, "username"))?,
+        full_name: s(u, "full_name").unwrap_or_default().to_owned(),
+        biography: s(u, "biography").unwrap_or_default().to_owned(),
+        external_url: non_empty(s(u, "external_url")),
+        category: non_empty(s(u, "category")),
+        follower_count: count("follower_count"),
+        following_count: count("following_count"),
+        media_count: count("media_count"),
+        is_private: flag(u, "/is_private"),
+        is_verified: flag(u, "/is_verified"),
+        following: flag(u, "/friendship_status/following"),
+        followed_by: flag(u, "/friendship_status/followed_by"),
+    })
 }
 
 /// `IGDThreadDetailQuery` is the only response with the viewer's username.

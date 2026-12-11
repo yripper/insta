@@ -1,7 +1,7 @@
 use super::*;
 use crate::domain::clock::fake::{FakeTimer, SeqGaps};
 use crate::domain::send_queue::Step;
-use crate::ig::fake::{FakeData, FakeInstagram, ME_ID, dm, group, me, text, user, voice};
+use crate::ig::fake::{FakeData, FakeInstagram, ME_ID, dm, group, hit, me, profile, text, user, voice};
 use crate::ig::types::IgError;
 use crate::whisper::WhisperError;
 use crate::whisper::fake::FakeWhisper;
@@ -63,7 +63,7 @@ fn rig() -> Rig {
 #[tokio::test]
 async fn pending_lists_one_to_one_chats_where_they_wrote_last() {
     let r = rig();
-    let p = r.a.pending().await.unwrap();
+    let p = r.a.pending(None).await.unwrap();
     let ids: Vec<&str> = p.chats.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, ["TH001", "TH003"]);
     let first = &p.chats[0];
@@ -79,10 +79,10 @@ async fn pending_respects_labels_and_clears_ended_ones() {
     let r = rig();
     r.a.set_label("ana", LabelKind::Done, None, None).await.unwrap();
     let ids = |p: PendingReport| p.chats.into_iter().map(|c| c.id).collect::<Vec<_>>();
-    assert_eq!(ids(r.a.pending().await.unwrap()), ["TH003"]);
+    assert_eq!(ids(r.a.pending(None).await.unwrap()), ["TH003"]);
     // A new incoming message clears done.
     r.api.data.lock().unwrap().threads[0].last_activity_ts = us(NOW - 5);
-    assert_eq!(ids(r.a.pending().await.unwrap()), ["TH001", "TH003"]);
+    assert_eq!(ids(r.a.pending(None).await.unwrap()), ["TH001", "TH003"]);
     assert_eq!(r.store.label("TH001").unwrap(), None, "ended label deleted");
 }
 
@@ -90,11 +90,11 @@ async fn pending_respects_labels_and_clears_ended_ones() {
 async fn pending_survives_a_broken_chat_but_not_a_dead_session() {
     let r = rig();
     r.api.data.lock().unwrap().fail_once.push_back(("thread TH001".into(), IgError::Http("boom".into())));
-    let p = r.a.pending().await.unwrap();
+    let p = r.a.pending(None).await.unwrap();
     assert!(p.chats[0].error.is_some());
     assert_eq!(p.chats[1].messages.len(), 1);
     r.api.data.lock().unwrap().fail_once.push_back(("thread TH001".into(), IgError::NeedsLogin));
-    assert!(r.a.pending().await.unwrap_err().is_fatal());
+    assert!(r.a.pending(None).await.unwrap_err().is_fatal());
 }
 
 #[tokio::test]
@@ -162,15 +162,15 @@ async fn set_label_validates_inputs() {
 async fn watch_and_category_and_listing() {
     let r = rig();
     r.a.set_watch("cy", WatchLevel::Muted).await.unwrap();
-    let names: Vec<String> = r.a.list_chats(None, 30).await.unwrap().into_iter().map(|c| c.id).collect();
+    let names: Vec<String> = r.a.list_chats(None, None, 30).await.unwrap().into_iter().map(|c| c.id).collect();
     assert_eq!(names, ["TH001", "TH002"], "groups and muted hidden");
-    let found = r.a.list_chats(Some("@cy"), 30).await.unwrap();
+    let found = r.a.list_chats(Some("@cy"), None, 30).await.unwrap();
     assert_eq!(found.len(), 1);
     assert!(found[0].muted);
     assert!(r.a.set_category("ana", "Friends").await.is_err());
     r.a.set_category("ana", "friends").await.unwrap();
     assert_eq!(r.store.thread_state("TH001").unwrap().category, "friends");
-    assert_eq!(r.a.list_chats(None, 1).await.unwrap().len(), 1);
+    assert_eq!(r.a.list_chats(None, None, 1).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -260,4 +260,103 @@ fn since_my_last_takes_their_trailing_run() {
     assert_eq!(all.len(), 2);
     assert!(more);
     assert_eq!(since_my_last(&[]), (vec![], false));
+}
+
+#[tokio::test]
+async fn pending_and_list_chats_filter_by_category() {
+    let r = rig();
+    r.a.set_category("cy", "dating").await.unwrap();
+    let p = r.a.pending(Some("dating")).await.unwrap();
+    assert_eq!(p.chats.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH003"]);
+    assert!(r.a.pending(Some("friends")).await.unwrap().chats.is_empty());
+    assert!(r.a.pending(Some("Not A Slug")).await.is_err());
+
+    let l = r.a.list_chats(None, Some("dating"), 30).await.unwrap();
+    assert_eq!(l.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH003"]);
+    assert_eq!(l[0].category, "dating");
+    let general = r.a.list_chats(None, Some("general"), 30).await.unwrap();
+    assert_eq!(general.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH001", "TH002"]);
+    assert!(r.a.list_chats(Some("ana"), Some("dating"), 30).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pending_category_filter_still_clears_ended_labels_everywhere() {
+    let r = rig();
+    r.store
+        .set_label("TH001", &Label { label: LabelKind::Done, snooze_until: None, note: None, set_at_ts: 0 })
+        .unwrap();
+    r.a.pending(Some("dating")).await.unwrap();
+    assert_eq!(r.store.label("TH001").unwrap(), None, "a newer message ended the done label");
+}
+
+fn old_chat_data() -> FakeData {
+    let mut d = data();
+    for i in 0..70 {
+        d.threads.push(dm(
+            &format!("TH5{i:02}"),
+            user(&format!("U5{i:02}"), &format!("filler{i:02}"), ""),
+            us(NOW - 100 - i),
+            true,
+        ));
+    }
+    let mut old = dm("TH777", user("U777", "oldflame", "Old Flame"), us(NOW - 9_000), false);
+    old.web_id = Some("7770".into());
+    d.threads.push(old);
+    d.messages.insert("TH777".into(), vec![text("I777", us(NOW - 9_000), "U777", "fake old hello")]);
+    d
+}
+
+#[tokio::test]
+async fn list_chats_reaches_old_chats_by_name_or_link() {
+    let r = rig_with(old_chat_data(), FakeWhisper::new(Ok(String::new())));
+    let by_name = r.a.list_chats(Some("Old Flame"), None, 30).await.unwrap();
+    assert_eq!(by_name.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH777"]);
+    assert_eq!(by_name[0].link.as_deref(), Some("https://www.instagram.com/direct/t/7770/"));
+
+    let r = rig_with(old_chat_data(), FakeWhisper::new(Ok(String::new())));
+    let by_link = r.a.list_chats(Some("https://www.instagram.com/direct/t/7770/"), None, 30).await.unwrap();
+    assert_eq!(by_link.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH777"]);
+    assert_eq!(r.api.count("thread_info 7770"), 1);
+    // The link now works everywhere a chat is named.
+    assert_eq!(r.a.read_history("instagram.com/direct/t/7770", 10, None).await.unwrap().chat_id, "TH777");
+}
+
+#[tokio::test]
+async fn list_chats_matches_recent_chats_by_web_id_without_extra_calls() {
+    let mut d = data();
+    d.threads[0].web_id = Some("1010".into());
+    let r = rig_with(d, FakeWhisper::new(Ok(String::new())));
+    let got = r.a.list_chats(Some("/direct/t/1010/"), None, 30).await.unwrap();
+    assert_eq!(got.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TH001"]);
+    assert_eq!(r.api.count("thread_info"), 0);
+}
+
+#[tokio::test]
+async fn search_people_marks_known_chats() {
+    let mut d = data();
+    d.people = vec![hit("U001", "ana", "Ana Example"), hit("U900", "anais", "")];
+    let r = rig_with(d, FakeWhisper::new(Ok(String::new())));
+    r.a.list_chats(None, None, 30).await.unwrap();
+    let got = r.a.search_people("@ana", 10).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].chat_id.as_deref(), Some("TH001"));
+    assert_eq!(got[1].chat_id, None);
+    assert_eq!(r.a.search_people("ana", 1).await.unwrap().len(), 1);
+    assert!(r.a.search_people(" @ ", 10).await.is_err());
+}
+
+#[tokio::test]
+async fn get_profile_by_handle_or_link_with_chat_id() {
+    let mut d = data();
+    d.profiles.insert("ana".into(), profile("U001", "ana", 1_234));
+    let r = rig_with(d, FakeWhisper::new(Ok(String::new())));
+    r.a.list_chats(None, None, 30).await.unwrap();
+    let p = r.a.get_profile("https://www.instagram.com/Ana/?hl=es").await.unwrap();
+    assert_eq!(p.profile.follower_count, Some(1_234));
+    assert_eq!(p.chat_id.as_deref(), Some("TH001"));
+    assert_eq!(p.link, "https://www.instagram.com/ana/");
+    assert_eq!(r.api.count("profile ana"), 1);
+    assert!(matches!(r.a.get_profile("@nobody").await, Err(Error::Invalid(m)) if m.contains("no account")));
+    assert!(r.a.get_profile("bad name").await.is_err());
+    assert_eq!(r.api.count("profile"), 2, "an invalid name never reaches Instagram");
 }

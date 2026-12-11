@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::api::{IgResult, InstagramApi};
-use super::types::{Credentials, IgError, InboxPage, Me, SentMessage, ThreadPage};
+use super::types::{Credentials, IgError, InboxPage, Me, Profile, SentMessage, Thread, ThreadPage, UserHit};
 use super::wire::{self, Viewer};
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -44,12 +44,21 @@ pub const MESSAGES: Op = Op { name: "IGDMessageListOffMsysQuery", doc_id: "28947
 pub const THREAD_DETAIL: Op = Op { name: "IGDThreadDetailQuery", doc_id: "28655271404173792" };
 pub const SEND_TEXT: Op = Op { name: "IGDirectTextSendMutation", doc_id: "28737274835943013" };
 pub const MARK_SEEN: Op = Op { name: "useIGDMarkThreadAsReadMutation", doc_id: "27399783383056109" };
+pub const PROFILE: Op = Op { name: "PolarisProfilePageContentQuery", doc_id: "40158838120366999" };
+
+/// The DM search box's people lookup (a REST call, not GraphQL).
+const SEARCH_PATH: &str = "/api/v1/direct_v2/ranked_recipients/";
+/// REST answers this `error` when `fb_dtsg_ag` is missing or stale ("close
+/// and reopen the browser window").
+const STALE_TOKEN_ERROR: i64 = 1_357_004;
 
 /// What the session taught us so far. All of it is re-derivable, so it only
 /// lives in memory.
 #[derive(Default)]
 struct SessionCache {
     dtsg: Option<String>,
+    /// `fb_dtsg_ag` for REST calls; comes from the same page as `dtsg`.
+    async_token: Option<String>,
     viewer: Option<Viewer>,
 }
 
@@ -141,15 +150,12 @@ impl HttpInstagram {
         }
     }
 
-    /// The `fb_dtsg` token, fetched from the inbox HTML once per session.
-    async fn dtsg(&self) -> IgResult<String> {
-        if let Some(t) = self.cache.lock().await.dtsg.clone() {
-            return Ok(t);
-        }
+    /// GETs a page the way a browser navigation does. `path` starts with `/`.
+    async fn html_page(&self, path: &str) -> IgResult<String> {
         self.pace().await;
         let resp = self
             .http
-            .get(format!("{}/direct/inbox/", self.base))
+            .get(format!("{}{path}", self.base))
             .header(COOKIE, self.cookie_header())
             .header(ACCEPT, "text/html")
             .header("Sec-Fetch-Site", "none")
@@ -159,11 +165,83 @@ impl HttpInstagram {
             .await
             .map_err(http_err)?;
         check_landing(&resp)?;
-        let html = resp.text().await.map_err(http_err)?;
+        resp.text().await.map_err(http_err)
+    }
+
+    /// The `fb_dtsg` token, fetched from the inbox HTML once per session
+    /// (along with the async token REST calls need).
+    async fn dtsg(&self) -> IgResult<String> {
+        if let Some(t) = self.cache.lock().await.dtsg.clone() {
+            return Ok(t);
+        }
+        let html = self.html_page("/direct/inbox/").await?;
         // A logged-out inbox page renders the login form without the token.
         let token = wire::extract_dtsg(&html).ok_or(IgError::NeedsLogin)?;
-        self.cache.lock().await.dtsg = Some(token.clone());
+        let mut cache = self.cache.lock().await;
+        cache.dtsg = Some(token.clone());
+        cache.async_token = wire::extract_async_token(&html);
         Ok(token)
+    }
+
+    async fn async_token(&self) -> IgResult<String> {
+        self.dtsg().await?;
+        self.cache
+            .lock()
+            .await
+            .async_token
+            .clone()
+            .ok_or_else(|| IgError::Decode("Instagram's page carried no async token (needed for search)".into()))
+    }
+
+    /// GETs one REST endpoint the way the web client does: `__a=1` and
+    /// `fb_dtsg_ag` in the query (without them the answer is HTML or error
+    /// 1357004). Returns the `payload`. Read-only calls, so a stale token is
+    /// refetched once.
+    async fn rest_get(&self, path: &str, query: &[(&str, &str)]) -> IgResult<Value> {
+        for attempt in 1..=2 {
+            let token = self.async_token().await?;
+            self.pace().await;
+            let params = query.iter().copied().chain([("__a", "1"), ("fb_dtsg_ag", token.as_str())]);
+            let url = reqwest::Url::parse_with_params(&format!("{}{path}", self.base), params)
+                .map_err(|_| IgError::Decode(format!("bad url for {path}")))?;
+            let resp = self
+                .http
+                .get(url)
+                .header(COOKIE, self.cookie_header())
+                .header("X-IG-App-ID", IG_APP_ID)
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("X-CSRFToken", &self.creds.csrftoken)
+                .send()
+                .await
+                .map_err(http_err)?;
+            check_landing(&resp)?;
+            let status = resp.status();
+            let text = resp.text().await.map_err(http_err)?;
+            tracing::debug!(path, status = status.as_u16(), "instagram call");
+            let body: Value = serde_json::from_str(text.trim_start_matches("for (;;);")).map_err(|_| {
+                IgError::Decode(format!(
+                    "{path} returned a web page instead of JSON (session expired, or Instagram changed its API)"
+                ))
+            })?;
+            if let Some(err) = wire::graphql_error(&body) {
+                return Err(err);
+            }
+            match body.get("error").and_then(Value::as_i64) {
+                Some(STALE_TOKEN_ERROR) if attempt == 1 => {
+                    let mut cache = self.cache.lock().await;
+                    cache.dtsg = None;
+                    cache.async_token = None;
+                    continue;
+                }
+                Some(code) => return Err(IgError::Http(format!("{path} answered error {code}"))),
+                None => {}
+            }
+            if !status.is_success() {
+                return Err(IgError::Http(format!("{path} returned {status}")));
+            }
+            return body.get("payload").cloned().ok_or_else(|| IgError::Decode(format!("{path}: no payload")));
+        }
+        Err(IgError::Decode(format!("{path}: Instagram kept rejecting the async token")))
     }
 
     /// POSTs one GraphQL operation. An HTML answer usually means a stale
@@ -293,6 +371,29 @@ fn messages_vars(thread_id: &str, cursor: Option<&str>, limit: usize) -> Value {
     })
 }
 
+/// Every flag is required (without them: `missing_required_variable_value`);
+/// the values are what the web client sends.
+fn profile_vars(user_id: &str) -> Value {
+    json!({
+        "enable_integrity_filters": true, "id": user_id,
+        "__relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider": true,
+        "__relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisProfileInformTreatmentBannerEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider": false,
+        "__relay_internal__pv__PolarisProfileRingsGradientEnabledrelayprovider": true,
+        "__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider": true,
+        "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": true,
+    })
+}
+
+/// Instagram usernames: letters, digits, `.` and `_`, up to 30. Checked here
+/// too because the name becomes a URL path.
+pub fn valid_username(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 30
+        && u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_')
+}
+
 fn thread_detail_vars(thread_key: &str) -> Value {
     json!({
         "min_uq_seq_id": null, "thread_fbid": thread_key,
@@ -385,6 +486,34 @@ impl InstagramApi for HttpInstagram {
         let viewer = self.viewer().await?;
         let body = self.graphql(MESSAGES, messages_vars(thread_id, cursor, limit.clamp(1, 50)), true).await?;
         wire::parse_messages(&body, &viewer.interop_fbid)
+    }
+
+    async fn thread_info(&self, id: &str) -> IgResult<Option<Thread>> {
+        // Both kinds of id are digits; anything else would only be rejected.
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let body = self.graphql(THREAD_DETAIL, thread_detail_vars(id), true).await?;
+        wire::parse_thread_detail(&body)
+    }
+
+    async fn search_users(&self, query: &str) -> IgResult<Vec<UserHit>> {
+        let payload =
+            self.rest_get(SEARCH_PATH, &[("mode", "universal"), ("query", query), ("show_threads", "true")]).await?;
+        Ok(wire::parse_user_hits(&payload))
+    }
+
+    async fn profile(&self, username: &str) -> IgResult<Option<Profile>> {
+        if !valid_username(username) {
+            return Err(IgError::Decode(format!("'{username}' is not an Instagram username")));
+        }
+        // The profile query takes the user id; the profile page carries it.
+        let html = self.html_page(&format!("/{username}/")).await?;
+        let Some(user_id) = wire::extract_profile_id(&html) else {
+            return Ok(None);
+        };
+        let body = self.graphql(PROFILE, profile_vars(&user_id), true).await?;
+        Ok(wire::parse_profile(&body))
     }
 
     async fn send_text(&self, thread_id: &str, text: &str) -> IgResult<SentMessage> {
