@@ -15,7 +15,7 @@ Writing in the user's voice: a tone profile per chat category and notes per chat
 - `voice_context` (`src/domain/voice.rs:47`) → `{category, profile, notes, profileStale, notesStale, needsLearning}` (camelCase, `:32`).
   - `notesStale` is **true when the chat has no notes** (wasap returned false there, so new chats never got notes).
   - `profileStale` is false with no profile; `needsLearning` = no profile or stale profile.
-- Tool behavior (`Actions::get_voice`, `src/domain/actions.rs:355`): with `needsLearning || notesStale` it adds `my_messages_in_chat` (up to `CHAT_SAMPLE = 60`); with `needsLearning` also `my_messages_in_category` (up to `CATEGORY_SAMPLE = 40` from at most `CATEGORY_THREADS = 3` other cached threads of the category, `:19`-`21`).
+- Tool behavior (`Actions::get_voice`, `src/domain/actions.rs:631`): with `needsLearning || notesStale` it adds `my_messages_in_chat` (up to `CHAT_SAMPLE = 60`); with `needsLearning` also `my_messages_in_category` (up to `CATEGORY_SAMPLE = 40` from at most `CATEGORY_THREADS = 3` other cached threads of the category, `:19`-`21`).
 - `stale_profiles` (`src/domain/voice.rs:70`), `valid_category` (`:81`, `^[a-z0-9_-]{1,32}$`).
 
 ## Key methods
@@ -32,7 +32,7 @@ store, ig (trait), render (`rfc3339`).
 - Profiles and notes are personal data: only in `~/.insta/insta.db`, never logged, committed or in fixtures. `profile_dates` returns no bodies.
 - Staleness only sees own messages insta has *read*. Messages the user typed in threads insta hasn't opened since don't count until they are read; age (21 days) is the backstop.
 - `own_activity` rows older than 22 days are pruned (`OWN_ACTIVITY_KEEP_SECS`, `src/store/voice.rs:14`): anything saved before the 21-day window is stale by age anyway.
-- The self-chat (`me`) is not a conversation: `get_voice`, `save_chat_notes`, `set_category` and `get_my_messages{chat}` refuse it (`peer_chat`, `src/domain/actions.rs:362`), and it never feeds a category sample or count. What the user saves to themselves isn't how they write to people.
+- The self-chat (`me`) is not a conversation: `get_voice`, `save_chat_notes`, `set_category` and `get_my_messages{chat}` refuse it (`peer_chat`, `src/domain/actions.rs:369`), and it never feeds a category sample or count. What the user saves to themselves isn't how they write to people.
 - Differs from wasap: wasap counts messages it sent toward staleness; insta doesn't (spec: "own non-insta messages").
 
 ## Testing

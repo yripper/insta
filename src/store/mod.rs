@@ -1,11 +1,13 @@
 //! SQLite store: triage state (watch level, category, labels), a metadata
 //! cache (thread peers), voice profiles and notes (Claude-written style
 //! descriptions), and message *ids* insta sent or saw. No message text, ever.
+//! The one kind of content kept: transcripts and captions of public posts.
 
 mod cache;
 mod schema;
 mod sent;
 mod state;
+mod transcripts;
 mod voice;
 
 use std::path::Path;
@@ -16,6 +18,7 @@ use rusqlite::Connection;
 
 pub use cache::CachedThread;
 pub use state::{DEFAULT_CATEGORY, Label, LabelKind, ThreadState, WatchLevel};
+pub use transcripts::{StoredPost, StoredTranscriptItem};
 pub use voice::{OWN_ACTIVITY_KEEP_SECS, VoiceEntry};
 
 pub struct Store {

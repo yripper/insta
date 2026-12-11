@@ -3,7 +3,7 @@ use rusqlite::Connection;
 
 /// Each entry upgrades `user_version` N to N+1. Append only; never edit a shipped one.
 /// Times: `*_ts` columns are Instagram item times in microseconds; `fetched_at`,
-/// `updated_at` and `snooze_until` are unix seconds.
+/// `updated_at`, `snooze_until`, `taken_at` and `transcribed_at` are unix seconds.
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE thread_state (
         thread_id TEXT PRIMARY KEY,
@@ -54,6 +54,26 @@ const MIGRATIONS: &[&str] = &[
     // The user's chat with themselves: cached so it can be read, but kept out
     // of voice samples and counts.
     "ALTER TABLE thread_cache ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0;",
+    // Transcripts and captions of public posts/reels (never DM text), so a
+    // post is paid for once. A post row exists only once all its videos were
+    // transcribed; photo-only posts have a row and no items.
+    "CREATE TABLE transcribed_posts (
+        code TEXT PRIMARY KEY,
+        author_username TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        taken_at INTEGER NOT NULL,
+        caption TEXT,
+        has_audio INTEGER NOT NULL,
+        transcribed_at INTEGER NOT NULL
+    );
+    CREATE INDEX transcribed_posts_at ON transcribed_posts (transcribed_at);
+    CREATE TABLE transcript_items (
+        code TEXT NOT NULL,
+        item_index INTEGER NOT NULL,
+        duration_ms INTEGER,
+        transcript TEXT NOT NULL,
+        PRIMARY KEY (code, item_index)
+    );",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {

@@ -7,4 +7,5 @@ pub mod pending;
 pub mod post_ref;
 pub mod render;
 pub mod send_queue;
+pub mod transcripts;
 pub mod voice;

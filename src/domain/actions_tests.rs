@@ -55,9 +55,16 @@ fn rig_with(d: FakeData, whisper: FakeWhisper) -> Rig {
 }
 
 fn rig_as(d: FakeData, whisper: FakeWhisper, me: Me) -> Rig {
+    build_rig(d, whisper, me, false)
+}
+
+/// With `db_on_disk`, the store lives at `<home>/insta.db` like the daemon's.
+fn build_rig(d: FakeData, whisper: FakeWhisper, me: Me, db_on_disk: bool) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let api = Arc::new(FakeInstagram::new(d));
-    let store = Arc::new(Store::open_in_memory().unwrap());
+    let store = Arc::new(
+        if db_on_disk { Store::open(&home.path().join("insta.db")) } else { Store::open_in_memory() }.unwrap(),
+    );
     let timer = Arc::new(FakeTimer::at(NOW * 1000));
     let queue = Arc::new(SendQueue::new(store.clone(), timer.clone(), Arc::new(SeqGaps::new(&[20_000]))));
     queue.attach(api.clone());
@@ -621,4 +628,355 @@ async fn get_post_refuses_an_image_over_the_cap() {
     let r = rig_with(d, FakeWhisper::new(Ok(String::new())));
     assert!(r.a.get_post("P100", true).await.is_err());
     assert!(!r.home.path().join("media").join("P100").join("1.jpg").exists());
+}
+
+// --- Post transcripts ---
+
+use crate::domain::transcripts::PostTranscript;
+
+const AUDIO: &str = "https://scontent.cdninstagram.com/fake/a.mp4";
+const AUDIO_B: &str = "https://scontent.cdninstagram.com/fake/b.mp4";
+const AUDIO_C: &str = "https://scontent.cdninstagram.com/fake/c.mp4";
+const VIDEO: &str = "https://scontent.cdninstagram.com/fake/v.mp4";
+/// An audio-only mp4, as the DASH audio track is served.
+const MP4: &[u8] = b"\0\0\0\x18ftypmp41fake";
+/// A progressive mp4 (video + audio): a different length so tests can tell them apart.
+const VIDEO_MP4: &[u8] = b"\0\0\0\x18ftypmp41fake video and audio";
+
+fn reel_item(audio: Option<&str>, video: Option<&str>, duration_ms: Option<u64>) -> MediaItem {
+    MediaItem {
+        is_video: true,
+        image_url: Some(format!("{CDN}/cover.jpg")),
+        video_url: video.map(str::to_string),
+        audio_url: audio.map(str::to_string),
+        duration_ms,
+    }
+}
+
+/// P001 a reel with an audio track, P002 a photo, P003 a carousel (photo,
+/// two videos), P004 a video with no audio track, P005 a reel whose audio is gone.
+fn transcripts_data() -> FakeData {
+    let mut d = data();
+    let ana = || user("U001", "ana", "Ana Example");
+    let posts = [
+        post(
+            "P001",
+            ana(),
+            1_700_000_000,
+            Some("fake caption"),
+            vec![reel_item(Some(AUDIO), Some(VIDEO), Some(60_000))],
+        ),
+        post("P002", ana(), 1_700_000_100, Some("fake photo caption"), vec![photo_item(&format!("{CDN}/1.jpg"))]),
+        post(
+            "P003",
+            ana(),
+            1_700_000_200,
+            None,
+            vec![
+                photo_item(&format!("{CDN}/1.jpg")),
+                reel_item(Some(AUDIO_B), None, Some(30_000)),
+                reel_item(Some(AUDIO_C), None, Some(45_500)),
+            ],
+        ),
+        post("P004", ana(), 1_700_000_300, None, vec![reel_item(None, Some(VIDEO), None)]),
+        post("P005", ana(), 1_700_000_400, None, vec![reel_item(Some(&format!("{CDN}/gone.mp4")), None, Some(1_000))]),
+    ];
+    for p in posts {
+        d.posts.insert(p.code.clone(), p);
+    }
+    for url in [AUDIO, AUDIO_B, AUDIO_C] {
+        d.media.insert(url.into(), MP4.to_vec());
+    }
+    d.media.insert(VIDEO.into(), VIDEO_MP4.to_vec());
+    d
+}
+
+fn transcripts_rig_with(whisper: FakeWhisper) -> Rig {
+    rig_with(transcripts_data(), whisper)
+}
+
+fn transcripts_rig() -> Rig {
+    transcripts_rig_with(FakeWhisper::new(Ok("hello world".into())))
+}
+
+fn inputs(posts: &[&str]) -> Vec<String> {
+    posts.iter().map(|p| p.to_string()).collect()
+}
+
+fn done(o: &PostOutcome) -> &PostTranscript {
+    match o {
+        PostOutcome::Done(t) => t,
+        PostOutcome::Failed { post, error } => panic!("{post} failed: {error}"),
+    }
+}
+
+fn failure(o: &PostOutcome) -> &str {
+    match o {
+        PostOutcome::Failed { error, .. } => error,
+        PostOutcome::Done(t) => panic!("{} unexpectedly done", t.post),
+    }
+}
+
+fn whisper_calls(r: &Rig) -> Vec<(usize, String)> {
+    r.whisper.calls.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn transcribe_posts_transcribes_a_reel_saves_it_and_then_serves_it_free() {
+    let r = transcripts_rig();
+    let rep = r.a.transcribe_posts(&inputs(&["https://www.instagram.com/reel/P001/?igsh=fake"])).await.unwrap();
+    let t = done(&rep.results[0]);
+    assert_eq!(t.post, "https://www.instagram.com/reel/P001/?igsh=fake");
+    assert_eq!((t.code.as_str(), t.link.as_str()), ("P001", "https://www.instagram.com/p/P001/"));
+    assert_eq!((t.author.username.as_str(), t.author.full_name.as_str()), ("ana", "Ana Example"));
+    assert_eq!(t.date, "2023-11-14T22:13:20Z");
+    assert_eq!(t.caption.as_deref(), Some("fake caption"));
+    assert!(!t.from_store && !t.no_audio);
+    let items: Vec<(u32, Option<u64>, &str)> =
+        t.items.iter().map(|i| (i.index, i.duration_secs, i.transcript.as_str())).collect();
+    assert_eq!(items, [(1, Some(60), "hello world")]);
+    assert_eq!((rep.billed_minutes, rep.transcribed, rep.from_store, rep.failed), (1.0, 1, 0, 0));
+    assert_eq!(whisper_calls(&r), [(MP4.len(), "voice.m4a".to_string())]);
+    let saved = r.store.transcribed_post("P001").unwrap().unwrap();
+    assert_eq!((saved.items[0].transcript.as_str(), saved.transcribed_at), ("hello world", NOW));
+
+    let calls = r.api.calls().len();
+    let again = r.a.transcribe_posts(&inputs(&["P001"])).await.unwrap();
+    let t = done(&again.results[0]);
+    assert!(t.from_store);
+    assert_eq!(t.items[0].transcript, "hello world");
+    assert_eq!(t.caption.as_deref(), Some("fake caption"));
+    assert_eq!((again.billed_minutes, again.transcribed, again.from_store), (0.0, 0, 1));
+    assert_eq!(r.api.calls().len(), calls, "no Instagram call for a saved post");
+    assert_eq!(whisper_calls(&r).len(), 1, "no OpenAI call for a saved post");
+}
+
+#[tokio::test]
+async fn saved_and_photo_posts_need_no_key_and_no_whisper() {
+    let r = transcripts_rig_with(FakeWhisper::new(Err(WhisperError::MissingKey)));
+    r.store
+        .save_transcribed_post(&StoredPost {
+            code: "P009".into(),
+            author_username: "bo".into(),
+            author_name: "Bo Example".into(),
+            taken_at: 1_700_000_000,
+            caption: None,
+            has_audio: true,
+            transcribed_at: NOW - 10,
+            items: vec![StoredTranscriptItem { index: 1, duration_ms: None, transcript: "hello world".into() }],
+        })
+        .unwrap();
+    let rep = r.a.transcribe_posts(&inputs(&["P009", "P002"])).await.unwrap();
+    assert!(done(&rep.results[0]).from_store);
+    let photo = done(&rep.results[1]);
+    assert!(photo.no_audio && !photo.from_store && photo.items.is_empty());
+    assert_eq!(photo.caption.as_deref(), Some("fake photo caption"));
+    assert_eq!(r.api.calls(), ["post P002"], "the saved post makes no call, the photo one");
+    assert!(whisper_calls(&r).is_empty());
+    let saved = r.store.transcribed_post("P002").unwrap().unwrap();
+    assert!(!saved.has_audio && saved.items.is_empty(), "photo posts are saved too");
+    assert_eq!((rep.billed_minutes, rep.transcribed, rep.from_store), (0.0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_carousel_gets_one_transcript_per_video() {
+    let r = transcripts_rig();
+    let rep = r.a.transcribe_posts(&inputs(&["P003"])).await.unwrap();
+    let t = done(&rep.results[0]);
+    let items: Vec<(u32, Option<u64>)> = t.items.iter().map(|i| (i.index, i.duration_secs)).collect();
+    assert_eq!(items, [(2, Some(30)), (3, Some(46))], "indexes count the photo too");
+    assert_eq!(r.api.count("fetch_media"), 2, "the photo isn't downloaded");
+    assert_eq!(whisper_calls(&r).len(), 2);
+    assert_eq!(r.store.transcribed_post("P003").unwrap().unwrap().items.len(), 2);
+}
+
+#[tokio::test]
+async fn the_audio_track_is_preferred_and_the_video_is_the_fallback() {
+    let r = transcripts_rig();
+    let rep = r.a.transcribe_posts(&inputs(&["P001", "P004"])).await.unwrap();
+    let fetched: Vec<String> = r.api.calls().into_iter().filter(|c| c.starts_with("fetch_media")).collect();
+    assert_eq!(fetched, [format!("fetch_media {AUDIO}"), format!("fetch_media {VIDEO}")]);
+    let sizes: Vec<usize> = whisper_calls(&r).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(sizes, [MP4.len(), VIDEO_MP4.len()]);
+    assert_eq!(done(&rep.results[1]).items[0].duration_secs, None, "unknown duration stays unknown");
+    assert_eq!(rep.billed_minutes, 1.0, "an unknown duration counts as 0");
+}
+
+#[tokio::test]
+async fn audio_over_whispers_cap_fails_that_post_and_saves_nothing() {
+    let mut d = transcripts_data();
+    d.media.insert(AUDIO.into(), vec![0; MAX_AUDIO_BYTES + 1]);
+    let r = rig_with(d, FakeWhisper::new(Ok("hello world".into())));
+    let rep = r.a.transcribe_posts(&inputs(&["P001", "P002"])).await.unwrap();
+    let err = failure(&rep.results[0]);
+    assert!(err.contains("over Whisper's 25 MB limit"), "{err}");
+    assert!(done(&rep.results[1]).no_audio);
+    assert_eq!(r.store.transcribed_post("P001").unwrap(), None);
+    assert!(whisper_calls(&r).is_empty());
+    assert_eq!((rep.failed, rep.transcribed, rep.billed_minutes), (1, 1, 0.0));
+}
+
+#[tokio::test]
+async fn one_failing_post_does_not_fail_the_others_and_order_is_kept() {
+    let r = transcripts_rig();
+    let rep =
+        r.a.transcribe_posts(&inputs(&["P404", "https://example.com/p/P001/", "P002", "P005", "P001"])).await.unwrap();
+    let err = failure(&rep.results[0]);
+    assert!(err.contains("not found (deleted, or private account you don't follow)"), "{err}");
+    assert!(failure(&rep.results[1]).contains("not an Instagram post"));
+    assert_eq!(done(&rep.results[2]).code, "P002");
+    assert!(!failure(&rep.results[3]).is_empty());
+    assert_eq!(done(&rep.results[4]).code, "P001");
+    let posts: Vec<&str> = rep
+        .results
+        .iter()
+        .map(|o| match o {
+            PostOutcome::Done(t) => t.post.as_str(),
+            PostOutcome::Failed { post, .. } => post.as_str(),
+        })
+        .collect();
+    assert_eq!(posts, ["P404", "https://example.com/p/P001/", "P002", "P005", "P001"], "input order");
+    assert_eq!((rep.transcribed, rep.from_store, rep.failed), (2, 0, 3));
+    assert_eq!(r.api.count("post"), 4, "the bad ref makes no call");
+    assert_eq!(r.store.transcribed_post("P005").unwrap(), None, "a failed post isn't saved");
+}
+
+#[tokio::test]
+async fn a_missing_key_stops_the_batch_before_any_download() {
+    let r = transcripts_rig_with(FakeWhisper::new(Err(WhisperError::MissingKey)));
+    let err = r.a.transcribe_posts(&inputs(&["P002", "P001", "P003"])).await.unwrap_err();
+    assert!(err.to_string().contains("insta set-openai-key"), "{err}");
+    assert_eq!(r.api.count("fetch_media"), 0, "nothing downloaded without a key");
+    assert_eq!(r.api.count("post P003"), 0, "the batch stops");
+    assert_eq!(r.store.transcribed_post("P001").unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_rejected_key_stops_the_batch() {
+    let r = transcripts_rig_with(FakeWhisper::new(Err(WhisperError::BadKey)));
+    let err = r.a.transcribe_posts(&inputs(&["P001", "P003"])).await.unwrap_err();
+    assert!(matches!(err, Error::Whisper(WhisperError::BadKey)), "{err}");
+    assert_eq!(r.api.count("post P003"), 0);
+    assert_eq!(r.store.transcribed_post("P001").unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_openai_failure_fails_only_that_post() {
+    let r = transcripts_rig_with(FakeWhisper::new(Err(WhisperError::Api("fake outage".into()))));
+    let rep = r.a.transcribe_posts(&inputs(&["P001", "P002"])).await.unwrap();
+    assert!(failure(&rep.results[0]).contains("fake outage"));
+    assert!(done(&rep.results[1]).no_audio);
+    assert_eq!(rep.billed_minutes, 0.0, "nothing was transcribed");
+}
+
+#[tokio::test]
+async fn a_challenge_mid_batch_aborts_it() {
+    let r = transcripts_rig();
+    r.api.data.lock().unwrap().fail_once.push_back(("post P003".into(), IgError::Challenge));
+    let err = r.a.transcribe_posts(&inputs(&["P001", "P003", "P002"])).await.unwrap_err();
+    assert!(err.is_fatal());
+    assert_eq!(r.api.count("post P002"), 0, "nothing after the challenge");
+    assert!(r.store.transcribed_post("P001").unwrap().is_some(), "posts finished before it stay saved");
+
+    let r = transcripts_rig();
+    r.api.data.lock().unwrap().fail_once.push_back((format!("fetch_media {AUDIO}"), IgError::NeedsLogin));
+    assert!(r.a.transcribe_posts(&inputs(&["P001", "P002"])).await.unwrap_err().is_fatal());
+    assert_eq!(r.api.count("post P002"), 0);
+}
+
+#[tokio::test]
+async fn more_than_20_posts_or_none_are_refused_without_calls() {
+    let r = transcripts_rig();
+    let many: Vec<String> = (0..=TRANSCRIBE_BATCH).map(|i| format!("P{i:03}")).collect();
+    assert_eq!(many.len(), 21);
+    let err = r.a.transcribe_posts(&many).await.unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)) && err.to_string().contains("1 to 20"), "{err}");
+    assert!(matches!(r.a.transcribe_posts(&[]).await, Err(Error::Invalid(_))));
+    assert!(r.api.calls().is_empty());
+    let twenty: Vec<String> = (0..TRANSCRIBE_BATCH).map(|_| "P002".to_string()).collect();
+    assert_eq!(r.a.transcribe_posts(&twenty).await.unwrap().results.len(), 20, "20 is fine");
+}
+
+#[tokio::test]
+async fn duplicate_posts_are_transcribed_once() {
+    let r = transcripts_rig();
+    let rep = r.a.transcribe_posts(&inputs(&["P001", "instagram.com/p/P001/", "P404", "P001", "P404"])).await.unwrap();
+    assert!(!done(&rep.results[0]).from_store);
+    assert!(done(&rep.results[1]).from_store && done(&rep.results[3]).from_store);
+    assert_eq!(failure(&rep.results[2]), failure(&rep.results[4]));
+    assert_eq!((r.api.count("post P001"), r.api.count("post P404")), (1, 1), "a repeat that failed isn't retried");
+    assert_eq!(whisper_calls(&r).len(), 1);
+    assert_eq!((rep.billed_minutes, rep.transcribed, rep.from_store, rep.failed), (1.0, 1, 2, 2));
+}
+
+#[tokio::test]
+async fn billed_minutes_add_up_over_the_batch() {
+    let r = transcripts_rig();
+    let rep = r.a.transcribe_posts(&inputs(&["P001", "P003", "P004", "P002"])).await.unwrap();
+    // 60 s + 30 s + 45.5 s (+ unknown, counted as 0) = 135.5 s.
+    assert_eq!(rep.billed_minutes, 2.3);
+    assert_eq!(whisper_calls(&r).len(), 4);
+}
+
+#[tokio::test]
+async fn transcription_writes_nothing_to_disk_but_the_database() {
+    let r = build_rig(transcripts_data(), FakeWhisper::new(Ok("hello world".into())), me(), true);
+    let rep = r.a.transcribe_posts(&inputs(&["P001", "P003", "P004", "P002"])).await.unwrap();
+    assert_eq!(rep.transcribed, 4);
+    let names: Vec<String> = std::fs::read_dir(r.home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.is_empty() && names.iter().all(|n| n.starts_with("insta.db")), "{names:?}");
+}
+
+#[tokio::test]
+async fn list_transcripts_lists_and_searches_saved_posts_without_network() {
+    let r = transcripts_rig();
+    r.a.transcribe_posts(&inputs(&["P001", "P002"])).await.unwrap();
+    let calls = r.api.calls().len();
+
+    let all = r.a.list_transcripts(None, 20).unwrap();
+    let codes: Vec<&str> = all.transcripts.iter().map(|t| t.code.as_str()).collect();
+    assert_eq!(codes, ["P002", "P001"], "newest first");
+    let photo = &all.transcripts[0];
+    assert!(photo.no_audio);
+    assert_eq!(photo.snippet.as_deref(), Some("fake photo caption"));
+    assert_eq!((photo.link.as_str(), photo.author.username.as_str()), ("https://www.instagram.com/p/P002/", "ana"));
+    assert_eq!((photo.date.as_str(), photo.transcribed_at.as_str()), ("2023-11-14T22:15:00Z", "2027-01-15T08:00:00Z"));
+
+    let hit = r.a.list_transcripts(Some("  HELLO "), 20).unwrap();
+    assert_eq!(hit.transcripts.len(), 1);
+    assert_eq!(
+        (hit.transcripts[0].code.as_str(), hit.transcripts[0].snippet.as_deref()),
+        ("P001", Some("hello world"))
+    );
+    assert_eq!(r.a.list_transcripts(Some("ANA"), 20).unwrap().transcripts.len(), 2, "author username matches");
+    assert!(r.a.list_transcripts(Some("absent"), 20).unwrap().transcripts.is_empty());
+    assert_eq!(r.a.list_transcripts(Some(""), 0).unwrap().transcripts.len(), 1, "limit is at least 1");
+    assert_eq!(r.api.calls().len(), calls, "listing makes no Instagram call");
+    assert_eq!(whisper_calls(&r).len(), 1, "nor an OpenAI one");
+}
+
+#[tokio::test]
+async fn list_transcripts_snippets_cut_multibyte_text_safely() {
+    let r = transcripts_rig();
+    let long = format!("{}needle{}", "é".repeat(150), "ñ".repeat(150));
+    r.store
+        .save_transcribed_post(&StoredPost {
+            code: "P010".into(),
+            author_username: "ana".into(),
+            author_name: String::new(),
+            taken_at: 1_700_000_000,
+            caption: None,
+            has_audio: true,
+            transcribed_at: NOW,
+            items: vec![StoredTranscriptItem { index: 1, duration_ms: Some(1_000), transcript: long }],
+        })
+        .unwrap();
+    let l = r.a.list_transcripts(Some("NEEDLE"), 5).unwrap();
+    let snippet = l.transcripts[0].snippet.as_deref().unwrap();
+    assert!(snippet.starts_with("…é") && snippet.ends_with("ñ…") && snippet.contains("needle"), "{snippet}");
+    assert_eq!(snippet.chars().count(), 202);
+    assert!(r.api.calls().is_empty());
 }
