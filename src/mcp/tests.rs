@@ -1,6 +1,6 @@
 use super::http::guard_router;
 use super::instructions::{BASE_INSTRUCTIONS, build_instructions, current_instructions, read_style_guide};
-use super::server::{InstaServer, SendArgs, parse_time};
+use super::server::{InstaServer, PendingArgs, SendArgs, parse_time};
 use super::state::{AppState, Connector, Deps};
 use crate::domain::clock::fake::{FakeTimer, SeqGaps};
 use crate::domain::send_queue::SendQueue;
@@ -113,38 +113,38 @@ async fn guard_fails_closed_on_empty_token() {
 #[tokio::test]
 async fn tools_report_needs_login_then_recover() {
     let r = rig();
-    let res = r.server.call_pending().await;
+    let res = r.server.call_pending(PendingArgs::default()).await;
     assert_eq!(res.is_error, Some(true));
     assert!(text_of(&res).contains("insta login"), "{}", text_of(&res));
 
     log_in(&r.secrets).await;
     r.api.data.lock().unwrap().fail_with = Some(IgError::NeedsLogin);
-    assert!(text_of(&r.server.call_pending().await).contains("insta login"));
+    assert!(text_of(&r.server.call_pending(PendingArgs::default()).await).contains("insta login"));
 
     r.api.data.lock().unwrap().fail_with = None;
-    let res = r.server.call_pending().await;
+    let res = r.server.call_pending(PendingArgs::default()).await;
     assert_ne!(res.is_error, Some(true), "{}", text_of(&res));
 
     // Dies mid-use, then recovers without a restart.
     r.api.data.lock().unwrap().fail_with = Some(IgError::NeedsLogin);
-    assert!(text_of(&r.server.call_pending().await).contains("insta login"));
+    assert!(text_of(&r.server.call_pending(PendingArgs::default()).await).contains("insta login"));
     r.api.data.lock().unwrap().fail_with = None;
-    assert_ne!(r.server.call_pending().await.is_error, Some(true));
+    assert_ne!(r.server.call_pending(PendingArgs::default()).await.is_error, Some(true));
 }
 
 #[tokio::test]
 async fn challenge_stops_all_instagram_calls_until_login_clears_it() {
     let r = rig();
     log_in(&r.secrets).await;
-    assert_ne!(r.server.call_pending().await.is_error, Some(true));
+    assert_ne!(r.server.call_pending(PendingArgs::default()).await.is_error, Some(true));
     r.api.data.lock().unwrap().fail_once.push_back(("inbox".into(), IgError::Challenge));
-    assert!(text_of(&r.server.call_pending().await).contains("security check"));
+    assert!(text_of(&r.server.call_pending(PendingArgs::default()).await).contains("security check"));
     assert!(r.store.challenge_at().unwrap().is_some());
     let calls = r.api.calls().len();
-    assert!(text_of(&r.server.call_pending().await).contains("security check"));
+    assert!(text_of(&r.server.call_pending(PendingArgs::default()).await).contains("security check"));
     assert_eq!(r.api.calls().len(), calls, "no Instagram call while challenged");
     r.store.clear_challenge().unwrap();
-    assert_ne!(r.server.call_pending().await.is_error, Some(true));
+    assert_ne!(r.server.call_pending(PendingArgs::default()).await.is_error, Some(true));
 }
 
 #[tokio::test]
@@ -194,7 +194,7 @@ fn parse_time_accepts_rfc3339_only() {
 }
 
 #[test]
-fn tools_list_has_all_17_tools() {
+fn tools_list_has_all_19_tools() {
     let mut names: Vec<String> =
         InstaServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
     names.sort();
@@ -204,6 +204,7 @@ fn tools_list_has_all_17_tools() {
             "clear_label",
             "get_my_messages",
             "get_pending",
+            "get_profile",
             "get_voice",
             "list_chats",
             "list_stale_profiles",
@@ -211,6 +212,7 @@ fn tools_list_has_all_17_tools() {
             "read_history",
             "save_chat_notes",
             "save_profile",
+            "search_people",
             "send_message",
             "send_status",
             "set_category",
@@ -220,4 +222,17 @@ fn tools_list_has_all_17_tools() {
             "transcribe_voice",
         ]
     );
+}
+
+#[tokio::test]
+async fn get_pending_takes_a_category() {
+    let r = rig();
+    log_in(&r.secrets).await;
+    let all = r.server.call_pending(PendingArgs::default()).await;
+    assert!(text_of(&all).contains("TH001"), "{}", text_of(&all));
+    let none = r.server.call_pending(PendingArgs { category: Some("dating".into()) }).await;
+    assert_ne!(none.is_error, Some(true));
+    assert!(!text_of(&none).contains("TH001"));
+    let bad = r.server.call_pending(PendingArgs { category: Some("Bad Slug".into()) }).await;
+    assert_eq!(bad.is_error, Some(true));
 }

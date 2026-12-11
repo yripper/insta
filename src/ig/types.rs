@@ -22,6 +22,8 @@ pub struct User {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thread {
     pub id: String,
+    /// `thread_key`: the id in instagram.com/direct/t/<id> links. Differs from `id`.
+    pub web_id: Option<String>,
     pub is_group: bool,
     /// The other person in a 1:1 thread. `None` for groups.
     pub peer: Option<User>,
@@ -32,6 +34,41 @@ pub struct Thread {
     pub unread: bool,
     /// Muted in the Instagram app itself.
     pub muted_in_app: bool,
+}
+
+/// A person from Instagram's DM search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserHit {
+    pub id: String,
+    pub username: String,
+    pub full_name: String,
+    pub is_private: bool,
+    pub is_verified: bool,
+    /// The user follows them.
+    pub following: bool,
+    /// They follow the user.
+    pub followed_by: bool,
+}
+
+/// What an Instagram profile page shows. Counts are `None` when Instagram
+/// leaves them out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Profile {
+    pub id: String,
+    pub username: String,
+    pub full_name: String,
+    pub biography: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub follower_count: Option<u64>,
+    pub following_count: Option<u64>,
+    pub media_count: Option<u64>,
+    pub is_private: bool,
+    pub is_verified: bool,
+    pub following: bool,
+    pub followed_by: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::types::{IgError, InboxPage, Me, SentMessage, ThreadPage};
+use super::types::{IgError, InboxPage, Me, Profile, SentMessage, Thread, ThreadPage, UserHit};
 
 pub type IgResult<T> = Result<T, IgError>;
 
@@ -14,6 +14,13 @@ pub trait InstagramApi: Send + Sync {
     async fn inbox(&self, cursor: Option<&str>, limit: usize) -> IgResult<InboxPage>;
     /// Messages newest first, plus a cursor for older ones.
     async fn thread(&self, thread_id: &str, cursor: Option<&str>, limit: usize) -> IgResult<ThreadPage>;
+    /// One thread by its id or its web link id (`thread_key`), wherever it
+    /// sits in the inbox. `None` when Instagram has no such thread. Marks nothing seen.
+    async fn thread_info(&self, id: &str) -> IgResult<Option<Thread>>;
+    /// People matching `query` in Instagram's DM search, best match first.
+    async fn search_users(&self, query: &str) -> IgResult<Vec<UserHit>>;
+    /// A profile by username (lowercase, already validated). `None` when no such account.
+    async fn profile(&self, username: &str) -> IgResult<Option<Profile>>;
     async fn send_text(&self, thread_id: &str, text: &str) -> IgResult<SentMessage>;
     /// Shows "Seen" to the other person, up to `item_id`.
     async fn mark_seen(&self, thread_id: &str, item_id: &str) -> IgResult<()>;

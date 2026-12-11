@@ -235,3 +235,64 @@ fn sender_id_prefers_the_instagram_id() {
     assert_eq!(p.messages[0].sender_id, "U001");
     assert!(!p.messages[0].from_me);
 }
+
+#[test]
+fn async_token_and_profile_id_come_from_page_html() {
+    let html = r#"["DTSGInitialData",[],{"token":"DT1","async_get_token":"AG1:2"}] ... "profile_id":"1001","x""#;
+    assert_eq!(extract_async_token(html).as_deref(), Some("AG1:2"));
+    assert_eq!(extract_profile_id(html).as_deref(), Some("1001"));
+    assert_eq!(extract_async_token("<html></html>"), None);
+    assert_eq!(extract_profile_id(r#""profile_id":"""#), None);
+    assert_eq!(extract_profile_id(r#""profile_id":"U1""#), None, "user ids are digits");
+}
+
+#[test]
+fn threads_carry_their_web_id() {
+    let p = parse_inbox(&inbox(vec![thread("TH001", false, vec![], 0)], false)).unwrap();
+    assert_eq!(p.page.threads[0].web_id.as_deref(), Some("KTH001"));
+}
+
+#[test]
+fn thread_detail_parses_one_thread_or_none() {
+    let t = thread("TH001", false, vec![text("I1", ME, 1000, "yo")], 1000)["node"].clone();
+    let body = json!({"data": {"get_slide_thread_nullable": t}});
+    let got = parse_thread_detail(&body).unwrap().unwrap();
+    assert_eq!(got.id, "TH001");
+    assert_eq!(got.web_id.as_deref(), Some("KTH001"));
+    assert!(got.last_item_from_me, "the viewer comes from the thread itself");
+    assert_eq!(parse_thread_detail(&json!({"data": {"get_slide_thread_nullable": null}})).unwrap(), None);
+    assert!(parse_thread_detail(&json!({"data": {}})).is_err());
+}
+
+#[test]
+fn user_hits_take_pk_numbers_or_strings_and_skip_other_entries() {
+    let payload = json!({"ranked_recipients": [
+        {"user": {"pk": 1001, "pk_id": "1001", "username": "ana", "full_name": "Ana Example", "is_private": true,
+                  "is_verified": false, "friendship_status": {"following": true, "followed_by": false}}},
+        {"user": {"pk_id": "1002", "username": "bo"}},
+        {"thread": {"thread_id": "X"}},
+        {"user": {"pk": 1003, "username": ""}}
+    ]});
+    let hits = parse_user_hits(&payload);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id, "1001");
+    assert!(hits[0].is_private && hits[0].following && !hits[0].followed_by);
+    assert_eq!(hits[1].id, "1002");
+    assert_eq!(hits[1].full_name, "");
+    assert!(parse_user_hits(&json!({})).is_empty());
+}
+
+#[test]
+fn profile_maps_counts_bio_and_friendship() {
+    let body = json!({"data": {"user": {"pk": "1001", "id": "1001", "username": "ana", "full_name": "Ana Example",
+        "biography": "fake bio", "external_url": "", "category": "Artist", "follower_count": 120,
+        "following_count": 80, "media_count": 7, "is_private": false, "is_verified": true,
+        "friendship_status": {"following": false, "followed_by": true}}}});
+    let p = parse_profile(&body).unwrap();
+    assert_eq!((p.id.as_str(), p.username.as_str(), p.biography.as_str()), ("1001", "ana", "fake bio"));
+    assert_eq!((p.follower_count, p.following_count, p.media_count), (Some(120), Some(80), Some(7)));
+    assert_eq!(p.external_url, None, "empty url is none");
+    assert_eq!(p.category.as_deref(), Some("Artist"));
+    assert!(p.is_verified && p.followed_by && !p.following);
+    assert_eq!(parse_profile(&json!({"data": {"user": null}})), None);
+}

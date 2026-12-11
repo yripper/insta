@@ -284,3 +284,135 @@ async fn pace_spaces_calls_1_5_to_3_seconds_apart() {
     let waited = Instant::now() - t0;
     assert!(waited >= Duration::from_millis(MIN_GAP_MS) && waited <= Duration::from_millis(MAX_GAP_MS));
 }
+
+const HTML_WITH_ASYNC: &str =
+    r#"<html><script>["DTSGInitialData",[],{"token":"DT1","async_get_token":"AG1"}]</script></html>"#;
+
+async fn mount_html_with_async(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/direct/inbox/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(HTML_WITH_ASYNC))
+        .mount(server)
+        .await;
+}
+
+fn query_of(req: &Request) -> std::collections::HashMap<String, String> {
+    req.url.query_pairs().into_owned().collect()
+}
+
+#[tokio::test]
+async fn thread_info_asks_thread_detail_by_id_or_key() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    mount_op(
+        &server,
+        THREAD_DETAIL,
+        json!({"data": {"get_slide_thread_nullable": {"as_ig_direct_thread": {"id": "1001", "thread_key": "2002",
+            "is_group": false, "users": [{"id": "U001", "username": "peer", "full_name": ""}],
+            "viewer": {"interop_messaging_user_fbid": "F000"}, "slide_messages": {"edges": []}}}}}),
+    )
+    .await;
+    let a = api(&server);
+    let t = a.thread_info("2002").await.unwrap().unwrap();
+    assert_eq!((t.id.as_str(), t.web_id.as_deref()), ("1001", Some("2002")));
+    let reqs = server.received_requests().await.unwrap();
+    let f = form(reqs.iter().find(|r| r.method.as_str() == "POST").unwrap());
+    assert_eq!(f["doc_id"], THREAD_DETAIL.doc_id);
+    let vars: Value = serde_json::from_str(&f["variables"]).unwrap();
+    assert_eq!(vars["thread_fbid"], "2002");
+
+    assert_eq!(a.thread_info("../x").await.unwrap(), None, "non-digit ids never reach Instagram");
+    let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
+    assert_eq!(posts, 1);
+}
+
+#[tokio::test]
+async fn search_users_sends_the_captured_rest_request() {
+    let server = MockServer::start().await;
+    mount_html_with_async(&server).await;
+    Mock::given(method("GET"))
+        .and(path(SEARCH_PATH))
+        .and(header("X-IG-App-ID", IG_APP_ID))
+        .and(header("Sec-Fetch-Site", "same-origin"))
+        .and(header("Cookie", "sessionid=S1; csrftoken=C1; ds_user_id=U000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"for (;;);{"__ar":1,"payload":{"ranked_recipients":[{"user":{"pk":1001,"username":"ana","full_name":"Ana"}}]}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let hits = api(&server).search_users("ana b").await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "1001");
+    let reqs = server.received_requests().await.unwrap();
+    let q = query_of(reqs.iter().find(|r| r.url.path() == SEARCH_PATH).unwrap());
+    assert_eq!(q["query"], "ana b");
+    assert_eq!(q["mode"], "universal");
+    assert_eq!(q["show_threads"], "true");
+    assert_eq!(q["__a"], "1");
+    assert_eq!(q["fb_dtsg_ag"], "AG1");
+}
+
+#[tokio::test]
+async fn stale_async_token_refetches_the_page_once() {
+    let server = MockServer::start().await;
+    mount_html_with_async(&server).await;
+    Mock::given(method("GET"))
+        .and(path(SEARCH_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"for (;;);{"__ar":1,"error":1357004,"payload":null}"#),
+        )
+        .mount(&server)
+        .await;
+    let err = api(&server).search_users("ana").await.unwrap_err();
+    assert!(matches!(err, IgError::Http(_)), "{err:?}");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.iter().filter(|r| r.url.path() == "/direct/inbox/").count(), 2);
+    assert_eq!(reqs.iter().filter(|r| r.url.path() == SEARCH_PATH).count(), 2);
+}
+
+#[tokio::test]
+async fn search_without_async_token_fails_without_calling() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    assert!(matches!(api(&server).search_users("ana").await, Err(IgError::Decode(_))));
+    let reqs = server.received_requests().await.unwrap();
+    assert!(reqs.iter().all(|r| r.url.path() != SEARCH_PATH));
+}
+
+#[tokio::test]
+async fn profile_reads_the_id_from_the_page_then_queries_it() {
+    let server = MockServer::start().await;
+    mount_html(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/ana/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"<script>{"profile_id":"1001"}</script>"#))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/nobody/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>Instagram</html>"))
+        .mount(&server)
+        .await;
+    mount_op(
+        &server,
+        PROFILE,
+        json!({"data": {"user": {"pk": "1001", "username": "ana", "full_name": "Ana", "biography": "fake",
+            "follower_count": 5}}}),
+    )
+    .await;
+    let a = api(&server);
+    let p = a.profile("ana").await.unwrap().unwrap();
+    assert_eq!((p.id.as_str(), p.follower_count), ("1001", Some(5)));
+    let reqs = server.received_requests().await.unwrap();
+    let f = form(reqs.iter().find(|r| r.method.as_str() == "POST").unwrap());
+    assert_eq!(f["fb_api_req_friendly_name"], PROFILE.name);
+    let vars: Value = serde_json::from_str(&f["variables"]).unwrap();
+    assert_eq!(vars["id"], "1001");
+    assert_eq!(vars["enable_integrity_filters"], true);
+    assert_eq!(vars.as_object().unwrap().len(), 9, "all the flags the web client sends");
+
+    assert_eq!(a.profile("nobody").await.unwrap(), None);
+    assert!(a.profile("../direct").await.is_err());
+    let posts = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "POST").count();
+    assert_eq!(posts, 1, "no profile query without an id, nothing for an invalid name");
+}

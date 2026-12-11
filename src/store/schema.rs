@@ -4,7 +4,8 @@ use rusqlite::Connection;
 /// Each entry upgrades `user_version` N to N+1. Append only; never edit a shipped one.
 /// Times: `*_ts` columns are Instagram item times in microseconds; `fetched_at`,
 /// `updated_at` and `snooze_until` are unix seconds.
-const MIGRATIONS: &[&str] = &["CREATE TABLE thread_state (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE thread_state (
         thread_id TEXT PRIMARY KEY,
         watch TEXT,
         category TEXT NOT NULL DEFAULT 'general'
@@ -47,7 +48,10 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE thread_state (
     CREATE TABLE kv (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
-    );"];
+    );",
+    // The id in instagram.com/direct/t/<id> links (Instagram's thread_key).
+    "ALTER TABLE thread_cache ADD COLUMN web_id TEXT;",
+];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;

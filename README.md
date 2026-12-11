@@ -11,7 +11,9 @@ Sibling of paperplane (Telegram), wasap (WhatsApp) and slackline (Slack).
 ## What it does
 
 - `get_pending`: one-on-one chats where the other person wrote last, newest first, minus the ones you muted or labeled.
-- Read any chat by `@username` or part of a name. Reels, posts, stories, GIFs, images and voice notes show as short markers.
+- `get_pending` and `list_chats` can be filtered by category (e.g. `dating`).
+- Read any chat by `@username`, part of a name, or its `instagram.com/direct/t/…` link. A name that isn't among the recent chats is looked for in about 235 older chats and in Instagram's people search. Reels, posts, stories, GIFs, images and voice notes show as short markers.
+- `search_people` finds accounts by name or username; `get_profile` shows one profile (name, bio, followers, following, posts).
 - Send replies as you, only after you approve the exact text. Sends are **queued**: the first goes at once, then one every 20–60 s (random), at most 30 per hour. `send_status` shows how each one went.
 - Labels: `done`, `waiting` (both cleared by their next message) and `snoozed` (until a time). Watch levels: `normal` / `muted`.
 - Voice: Claude learns how you write per category of chat (friends, work...) and per chat, from your own messages fetched live, and saves a short style description. It refreshes it when it goes stale.

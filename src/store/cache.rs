@@ -6,6 +6,9 @@ use rusqlite::{OptionalExtension, params};
 use super::Store;
 
 const CHALLENGE_KEY: &str = "challenge_at";
+/// When the inbox was last listed. Separate from row times: a chat fetched
+/// on its own (by link) doesn't mean the inbox list is fresh.
+const INBOX_AT_KEY: &str = "inbox_listed_at";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedThread {
@@ -13,6 +16,8 @@ pub struct CachedThread {
     pub peer_id: String,
     pub username: String,
     pub full_name: String,
+    /// The id in instagram.com/direct/t/<id> links, when known.
+    pub web_id: Option<String>,
     pub fetched_at: i64,
 }
 
@@ -24,9 +29,9 @@ impl Store {
         let tx = conn.transaction()?;
         for t in threads {
             tx.execute(
-                "INSERT OR REPLACE INTO thread_cache (thread_id, peer_id, username, full_name, fetched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![t.thread_id, t.peer_id, t.username, t.full_name, t.fetched_at],
+                "INSERT OR REPLACE INTO thread_cache (thread_id, peer_id, username, full_name, web_id, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![t.thread_id, t.peer_id, t.username, t.full_name, t.web_id, t.fetched_at],
             )?;
         }
         tx.commit()?;
@@ -37,7 +42,7 @@ impl Store {
     pub fn cached_threads(&self) -> Result<Vec<CachedThread>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT thread_id, peer_id, username, full_name, fetched_at FROM thread_cache
+            "SELECT thread_id, peer_id, username, full_name, web_id, fetched_at FROM thread_cache
              ORDER BY fetched_at DESC, thread_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -46,7 +51,8 @@ impl Store {
                 peer_id: r.get(1)?,
                 username: r.get(2)?,
                 full_name: r.get(3)?,
-                fetched_at: r.get(4)?,
+                web_id: r.get(4)?,
+                fetched_at: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -54,6 +60,18 @@ impl Store {
 
     pub fn threads_fetched_at(&self) -> Result<Option<i64>> {
         Ok(self.conn().query_row("SELECT MAX(fetched_at) FROM thread_cache", [], |r| r.get(0))?)
+    }
+
+    pub fn set_inbox_listed(&self, at: i64) -> Result<()> {
+        self.conn()
+            .execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)", params![INBOX_AT_KEY, at.to_string()])?;
+        Ok(())
+    }
+
+    pub fn inbox_listed_at(&self) -> Result<Option<i64>> {
+        let raw: Option<String> =
+            self.conn().query_row("SELECT value FROM kv WHERE key = ?1", [INBOX_AT_KEY], |r| r.get(0)).optional()?;
+        Ok(raw.and_then(|v| v.parse().ok()))
     }
 
     /// Up to `limit` cached threads in `category` other than `except`, most recently seen first.

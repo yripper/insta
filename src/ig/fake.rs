@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use super::api::{IgResult, InstagramApi};
-use super::types::{IgError, InboxPage, Me, Message, MessageKind, SentMessage, Thread, ThreadPage, User};
+use super::types::{
+    IgError, InboxPage, Me, Message, MessageKind, Profile, SentMessage, Thread, ThreadPage, User, UserHit,
+};
 
 pub const ME_ID: &str = "U000";
 
@@ -18,6 +20,10 @@ pub struct FakeData {
     /// Per thread, newest first.
     pub messages: HashMap<String, Vec<Message>>,
     pub media: HashMap<String, Vec<u8>>,
+    /// What the DM search knows; a query matches username or name substrings.
+    pub people: Vec<UserHit>,
+    /// Profiles by username.
+    pub profiles: HashMap<String, Profile>,
     /// When set, every call fails with this error.
     pub fail_with: Option<IgError>,
     /// Each entry fails the next call whose recorded string starts with the prefix, once.
@@ -41,6 +47,7 @@ pub fn user(id: &str, username: &str, full_name: &str) -> User {
 pub fn dm(id: &str, peer: User, last_ts: i64, last_from_me: bool) -> Thread {
     Thread {
         id: id.into(),
+        web_id: None,
         is_group: false,
         peer: Some(peer),
         last_activity_ts: last_ts,
@@ -53,12 +60,43 @@ pub fn dm(id: &str, peer: User, last_ts: i64, last_from_me: bool) -> Thread {
 pub fn group(id: &str, last_ts: i64) -> Thread {
     Thread {
         id: id.into(),
+        web_id: None,
         is_group: true,
         peer: None,
         last_activity_ts: last_ts,
         last_item_from_me: false,
         unread: true,
         muted_in_app: false,
+    }
+}
+
+pub fn hit(id: &str, username: &str, full_name: &str) -> UserHit {
+    UserHit {
+        id: id.into(),
+        username: username.into(),
+        full_name: full_name.into(),
+        is_private: false,
+        is_verified: false,
+        following: false,
+        followed_by: false,
+    }
+}
+
+pub fn profile(id: &str, username: &str, followers: u64) -> Profile {
+    Profile {
+        id: id.into(),
+        username: username.into(),
+        full_name: format!("{username} Example"),
+        biography: "fake bio".into(),
+        external_url: None,
+        category: None,
+        follower_count: Some(followers),
+        following_count: Some(1),
+        media_count: Some(2),
+        is_private: false,
+        is_verified: false,
+        following: false,
+        followed_by: false,
     }
 }
 
@@ -143,6 +181,28 @@ impl InstagramApi for FakeInstagram {
         };
         let (messages, older_cursor) = page(all, cursor, limit);
         Ok(ThreadPage { messages, older_cursor })
+    }
+
+    async fn thread_info(&self, id: &str) -> IgResult<Option<Thread>> {
+        self.record(format!("thread_info {id}"))?;
+        let d = self.data.lock().unwrap();
+        Ok(d.threads.iter().find(|t| t.id == id || t.web_id.as_deref() == Some(id)).cloned())
+    }
+
+    async fn search_users(&self, query: &str) -> IgResult<Vec<UserHit>> {
+        self.record(format!("search_users {query}"))?;
+        let q = query.to_lowercase();
+        let d = self.data.lock().unwrap();
+        Ok(d.people
+            .iter()
+            .filter(|h| h.username.contains(&q) || h.full_name.to_lowercase().contains(&q))
+            .cloned()
+            .collect())
+    }
+
+    async fn profile(&self, username: &str) -> IgResult<Option<Profile>> {
+        self.record(format!("profile {username}"))?;
+        Ok(self.data.lock().unwrap().profiles.get(username).cloned())
     }
 
     async fn send_text(&self, thread_id: &str, body: &str) -> IgResult<SentMessage> {
